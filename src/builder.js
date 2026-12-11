@@ -244,6 +244,14 @@ function tonemapChain(v) {
   // linear light with 100 nits = SDR white, then "mobius": everyday tones stay as they are, only highlights are compressed
   return `zscale=tin=${tin}:pin=bt2020:min=bt2020nc:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:param=0.3:peak=${num(peak)},zscale=t=bt709:m=bt709:r=tv`;
 }
+// An SDR result must not carry the source's HDR metadata (HDR10 mastering data, HDR10+, Dolby Vision), or
+// players treat it as HDR. Only the kinds this ffmpeg build knows are named; older builds lack the Dolby ones.
+const HDR_SIDE = ['MASTERING_DISPLAY_METADATA', 'CONTENT_LIGHT_LEVEL', 'DYNAMIC_HDR_PLUS', 'DOVI_RPU_BUFFER', 'DOVI_METADATA'];
+function stripHdrSide(caps) {
+  if (!feat(caps, 'filters', 'sidedata')) return [];
+  const known = caps && Array.isArray(caps.sidedata) ? caps.sidedata : HDR_SIDE.slice(0, 3);
+  return HDR_SIDE.filter((t) => known.includes(t)).map((t) => `sidedata=mode=delete:type=${t}`);
+}
 // HDR10 static metadata handed to the CPU encoders in their own syntax (hardware encoders take it from ffmpeg).
 function hdrEncParams(encName, v) {
   const m = v && v.master, c = v && v.cll;
@@ -376,7 +384,7 @@ function buildPlan(item, settings, caps, lane) {
     const f = [];
     if (deint) f.push('bwdif=mode=send_frame:parity=auto:deint=interlaced');
     if (dims) f.push(`scale=${dims.w}:${dims.h}:flags=lanczos`);
-    if (toSdr) f.push(tonemapChain(v));
+    if (toSdr) f.push(tonemapChain(v), ...stripHdrSide(caps));
     f.push('format=' + pix);
     return ['-vf', f.join(',')];
   };
@@ -491,4 +499,4 @@ function parseMeasure(stderr) {
 
 function commandLine(exe, args) { return [exe, ...args].map(quoteArg).join(' '); }
 
-module.exports = { hdrKind, tonemapChain, hdrEncParams, grabArgs, alreadyConverted, SMART_VMAF, ALIGN_OFFSETS, canSmartSkip, initialSearchQ, qualityRange, qualityValue, srcVideoKbps, measureArgs, alignAllArgs, parseAlignAll, parseMeasure, DEFAULTS, buildPlan, probeArgs, parseTime, fmtTime, splitArgs, commandLine, targetDims, videoEncArgs, HW_NAME, QUALITY };
+module.exports = { stripHdrSide, hdrKind, tonemapChain, hdrEncParams, grabArgs, alreadyConverted, SMART_VMAF, ALIGN_OFFSETS, canSmartSkip, initialSearchQ, qualityRange, qualityValue, srcVideoKbps, measureArgs, alignAllArgs, parseAlignAll, parseMeasure, DEFAULTS, buildPlan, probeArgs, parseTime, fmtTime, splitArgs, commandLine, targetDims, videoEncArgs, HW_NAME, QUALITY };

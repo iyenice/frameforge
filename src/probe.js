@@ -50,7 +50,8 @@ function parseProbe(j) {
       p.video = { index: st.index, codec: st.codec_name || '?', width: w, height: h, dispW: swap ? h : w, dispH: swap ? w : h, rotation: rot,
         fps: fraction(st.avg_frame_rate) || fraction(st.r_frame_rate), pixFmt: pix, bitDepth: depth,
         interlaced: ['tt', 'bb', 'tb', 'bt'].includes(st.field_order),
-        hdr: ['smpte2084', 'arib-std-b67'].includes(st.color_transfer) || hdrSide,
+        // HDR by its transfer curve, or by Dolby Vision; leftover HDR10 metadata on a file tagged as SDR does not make it HDR
+        hdr: ['smpte2084', 'arib-std-b67'].includes(st.color_transfer) || !!dv || (hdrSide && !known(st.color_transfer)),
         transfer: known(st.color_transfer), primaries: known(st.color_primaries), space: known(st.color_space),
         dovi: dv ? { profile: Number(dv.dv_profile) || 0, compat: Number(dv.dv_bl_signal_compatibility_id) || 0 } : null,
         master: parseMaster(side.find((sd) => /Mastering display/i.test(sd.side_data_type || ''))),

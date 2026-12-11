@@ -35,6 +35,7 @@ sh tests/make-samples.sh          # generates small test videos into tests/sampl
 npm test                          # builder, probe and real CPU conversions
 python3 tests/overwrite_e2e.py    # overwrite / undo / watch scenarios in real Electron (Linux, needs xvfb)
 python3 tests/preview_e2e.py      # before/after preview dialog in real Electron (Linux, needs xvfb)
+sh tests/get-real-hdr.sh           # optional: real HDR10 / Dolby Vision clips from the FFmpeg test suite for 6 more unit tests
 LIBRARY=/path/to/videos python3 tests/library_e2e.py   # overwrite + undo over a copy of your own folder
 ```
 

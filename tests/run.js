@@ -267,8 +267,54 @@ if (hasHdr) {
     r = spawnSync('ffmpeg', B.grabArgs(h264.path, { times: [0.6, 2, 3.4], pattern: path.join(d, 'b-%d.png') }), { encoding: 'utf8' });
     assert.strictEqual(r.status, 0, r.stderr); assert.strictEqual(fs.readdirSync(d).filter((x) => x[0] === 'b').length, 3);
   });
+  t('an SDR result is stripped of HDR metadata, and leftover HDR10 metadata on an SDR-tagged file is not HDR', () => {
+    const p = B.buildPlan(pq, { vcodec: 'h264' }, Object.assign({}, FULLF, { filters: ['zscale', 'tonemap', 'sidedata'], sidedata: ['MASTERING_DISPLAY_METADATA', 'CONTENT_LIGHT_LEVEL', 'DYNAMIC_HDR_PLUS', 'DOVI_RPU_BUFFER', 'DOVI_METADATA'] }));
+    for (const k of ['MASTERING_DISPLAY_METADATA', 'CONTENT_LIGHT_LEVEL', 'DYNAMIC_HDR_PLUS', 'DOVI_RPU_BUFFER', 'DOVI_METADATA']) assert(vfOf(p.attempts[0]).includes('sidedata=mode=delete:type=' + k), k);
+    assert.deepStrictEqual(B.stripHdrSide({ filters: ['sidedata'] }).length, 3, 'unknown build: only the kinds every build has');
+    assert.deepStrictEqual(B.stripHdrSide({ filters: ['scale'] }), []);
+    assert(!vfOf(B.buildPlan(pq, { vcodec: 'hevc' }, FULLF).attempts[0]).includes('sidedata'), 'kept HDR keeps its metadata');
+    const r = convert(pq, { vcodec: 'h264' }, Object.assign({}, FULLF, { filters: ['zscale', 'tonemap', 'sidedata'], sidedata: ['MASTERING_DISPLAY_METADATA', 'CONTENT_LIGHT_LEVEL', 'DYNAMIC_HDR_PLUS'] }));
+    assert(!r.p.video.hdr && !firstFrameSide(r.out).some((x) => /Mastering|Content light/.test(x.side_data_type)), 'no HDR10 metadata in the SDR result');
+    const st = (tr, side) => parseProbe({ format: { duration: '1' }, streams: [{ index: 0, codec_type: 'video', codec_name: 'h264', width: 16, height: 16, pix_fmt: 'yuv420p', color_transfer: tr, side_data_list: side }] }).video.hdr;
+    const md = [{ side_data_type: 'Mastering display metadata' }];
+    assert.strictEqual(st('bt709', md), false); assert.strictEqual(st(undefined, md), true); assert.strictEqual(st('smpte2084', []), true);
+  });
   t('settings: HDR default is keep', () => assert.strictEqual(B.DEFAULTS.hdr, 'keep'));
 } else console.log('  (skipped: run tests/make-samples.sh for the HDR samples)');
+
+// Real HDR10 and Dolby Vision clips from FFmpeg's own test suite (tests/get-real-hdr.sh downloads them; not kept in this repository).
+const REAL = process.env.REAL_HDR || path.join(SAMPLES, 'real');
+if (fs.existsSync(path.join(REAL, 'dv84.mov'))) {
+  console.log('real HDR and Dolby Vision clips');
+  const real = (n) => { const f = path.join(REAL, n); return { path: f, probe: probe(f), trim: { start: '', end: '' } }; };
+  const RC = Object.assign({}, NONE, { filters: ['zscale', 'tonemap', 'sidedata'], sidedata: ['MASTERING_DISPLAY_METADATA', 'CONTENT_LIGHT_LEVEL', 'DYNAMIC_HDR_PLUS'], enc: ['libx264', 'libx265', 'libsvtav1'] });
+  const dv84 = real('dv84.mov');
+  t('iPhone Dolby Vision 8.4 clip: read as HLG + Dolby Vision profile 8, portrait', () => {
+    const v = dv84.probe.video; assert.strictEqual(B.hdrKind(v), 'hlg'); assert.deepStrictEqual(v.dovi, { profile: 8, compat: 4 }); assert.strictEqual(v.dispW, 1080); assert.strictEqual(v.dispH, 1920);
+  });
+  t('iPhone Dolby Vision 8.4 -> HEVC: HLG kept, upright, no Dolby Vision record left behind', () => {
+    const r = convert(dv84, { vcodec: 'hevc' }, RC); const v = r.p.video;
+    assert(r.plan.notes.some((x) => /Dolby Vision source: the HLG HDR picture is kept/.test(x)));
+    assert.strictEqual(v.transfer, 'arib-std-b67'); assert.strictEqual(v.primaries, 'bt2020'); assert.strictEqual(v.bitDepth, 10); assert.strictEqual(v.dovi, null); assert.strictEqual(v.dispW, 1080); assert.strictEqual(v.dispH, 1920);
+  });
+  t('iPhone Dolby Vision 8.4 -> H.264: tone mapped SDR, not HDR any more', () => {
+    const r = convert(dv84, { vcodec: 'h264' }, RC); const v = r.p.video;
+    assert(r.plan.toSdr); assert.strictEqual(v.transfer, 'bt709'); assert.strictEqual(v.bitDepth, 8); assert(!v.hdr); assert.strictEqual(v.dovi, null);
+  });
+  if (fs.existsSync(path.join(REAL, 'dovi-p81.mp4'))) t('Dolby Vision 8.1 (HDR10 underneath) -> HEVC keeps PQ and its mastering metadata', () => {
+    const it = real('dovi-p81.mp4'); assert.deepStrictEqual(it.probe.video.dovi, { profile: 8, compat: 1 }); assert(it.probe.video.master, 'metadata found on the first frame');
+    const r = convert(it, { vcodec: 'hevc' }, RC); assert.strictEqual(r.p.video.transfer, 'smpte2084'); assert(r.p.video.master); assert.deepStrictEqual(r.p.video.cll, { max: 1000, avg: 400 });
+  });
+  if (fs.existsSync(path.join(REAL, 'dovi-p5.mp4'))) t('Dolby Vision profile 5: flagged, not tagged or tone mapped as if it were HDR10', () => {
+    const it = real('dovi-p5.mp4'); assert.strictEqual(it.probe.video.dovi.profile, 5);
+    for (const vc of ['hevc', 'h264']) { const p = B.buildPlan(it, { vcodec: vc }, RC); assert(p.notes.some((x) => /profile 5.*Use Remux/.test(x))); assert(!p.toSdr && !p.hdrOut); }
+  });
+  if (fs.existsSync(path.join(REAL, 'hdr10tags-both.mkv'))) t('HDR10 MKV with metadata in the container: kept for HEVC; the H.264 result is SDR for FrameForge', () => {
+    const it = real('hdr10tags-both.mkv'); assert(it.probe.video.master && it.probe.video.cll.max === 1000);
+    const k = convert(it, { vcodec: 'hevc' }, RC); assert(k.p.video.hdr && k.p.video.master);
+    const s = convert(it, { vcodec: 'h264' }, RC); assert.strictEqual(s.p.video.transfer, 'bt709'); assert(!s.p.video.hdr, 'not seen as HDR again');
+  });
+} else console.log('  (real HDR clips skipped: run tests/get-real-hdr.sh)');
 
 console.log('real conversions (CPU path, local ffmpeg)');
 t('H.264 MP4, keep audio', () => { const r = convert(h264, { vcodec: 'h264' }); assert.strictEqual(r.p.video.codec, 'h264'); assert.strictEqual(r.p.audio[0].codec, 'aac'); assert(Math.abs(r.p.duration - 4) < 0.2); });

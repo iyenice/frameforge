@@ -71,13 +71,16 @@ async function detectHardware(force) {
     ? run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
         '(Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name)`t$($_.DriverVersion)" }) -join "|"'], 15000)
     : Promise.resolve({ ok: false, stdout: '' });
-  const [encs, filts, gpuRes] = await Promise.all([
+  const [encs, filts, sdHelp, gpuRes] = await Promise.all([
     run(FFMPEG, ['-hide_banner', '-encoders'], 20000),
     run(FFMPEG, ['-hide_banner', '-filters'], 20000),
+    run(FFMPEG, ['-hide_banner', '-h', 'filter=sidedata'], 20000),
     gpuQuery,
   ]);
   if (process.env.FRAMEFORGE_FAKE_FILTER) (out.fakeFilter = process.env.FRAMEFORGE_FAKE_FILTER);
   if (encs.ok) out.enc = names(encs.stdout, /^ [VAS][A-Z.]{5} +\S+/gm);
+  // which kinds of per-frame metadata this build can strip (used when HDR is converted to SDR)
+  if (sdHelp.ok) { const t = sdHelp.stdout.match(/^\s+[A-Z][A-Z0-9_]{3,}(?=\s)/gm); if (t) out.sidedata = t.map((x) => x.trim()); }
   if (filts.ok) out.filters = names(filts.stdout, /^ [A-Z.]{2,3} +\S+ +\S+->\S+/gm);
   let gpuSig = '';
   if (gpuRes.ok && gpuRes.stdout.trim()) {
