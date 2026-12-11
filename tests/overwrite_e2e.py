@@ -113,8 +113,7 @@ if want('G'):
     print('G. second pass over an already-converted folder, trim, backup-name clash, changed file')
     d,b,res=run('G1',{'solo.mov':S+'/rot.mov','clip.mp4':S+'/h264_1080.mp4'},[{"name":"a","add":["$IN"],"start":True},{"name":"b","pre":"window.__test.S.items.length=0; 0","add":["$IN"],"start":True}])
     t=tree(d); it=items(res)
-    first={}
-    check('second run leaves already-converted files alone', all('already converted' in (v.get('kept') or '') for v in it.values()) and all(md5(os.path.join(d,k))==first.get(k) for k in first) and len([k for k in t if k.startswith(ORI)])==2, {k:(v['state'],v.get('kept')) for k,v in it.items()})
+    check('second run leaves already-converted files alone', len(it)==2 and all('already converted' in (v.get('kept') or '') for v in it.values()) and len([k for k in t if k.startswith(ORI)])==2, {k:(v['state'],v.get('kept')) for k,v in it.items()})
     check('second run did not pick up the backup folder as new work', not any('originals' in (v.get('outPath') or '') for v in it.values()) and len(it)==2, list(it))
     d,b,res=run('G2',{'long.mp4':OW+'/long.mp4'},[{"name":"a","add":["$IN"],"js":"window.__test.S.items[0].trim={start:'5',end:'0:12'}; 0","start":True}])
     t=tree(d)
@@ -136,3 +135,4 @@ if want('H'):
 
 bad=[r for r in R if not r[1]]
 print(f'\n{len(R)-len(bad)} passed, {len(bad)} failed')
+sys.exit(1 if bad else 0)

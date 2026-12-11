@@ -40,7 +40,7 @@ const DEFAULTS = {
   speed: 'balanced', resolution: 'source', fps: 'source', deinterlace: 'auto', tenBit: 'keep', hwDecode: true,
   audioMode: 'auto', audioBitrate: 160, audioTracks: 'all', subsMode: 'keep',
   remuxContainer: 'mp4', audioFormat: 'mp3', audioOnlyBitrate: 192,
-  outMode: 'subfolder', outDir: '', suffix: '', jobs: 1, extraArgs: '', ui: 'basic', measure: false, smart: true, scoreSearch: false, sameFormat: false, targetVmaf: 93, watchDir: '', watchOn: false, ffCheck: true,
+  outMode: 'subfolder', outDir: '', suffix: '', jobs: 1, extraArgs: '', ui: 'basic', measure: false, smart: true, scoreSearch: false, sameFormat: false, targetVmaf: 93, watchDir: '', watchOn: false, ffCheck: true, ffAutoUpdate: true,
 };
 
 function parseTime(t) {
@@ -147,8 +147,8 @@ const SMART_VMAF = { veryhigh: 96, high: 94, medium: 91, small: 87 };
 function alreadyConverted(settings, item, plan) {
   const s = Object.assign({}, DEFAULTS, settings);
   const v = item && item.probe && item.probe.video;
-  if (s.mode !== 'video' || !s.smart || !v || !item.probe.ffTag) return false;
-  if (!plan || plan.error || plan.dims) return false;
+  if (s.mode !== 'video' || !s.smart || s.rateMode !== 'quality' || s.quality === 'custom' || !v || !item.probe.ffTag) return false;
+  if (!plan || plan.error || plan.dims || !plan.comparable) return false;
   if (plan.trim && (plan.trim.start || plan.trim.end != null)) return false;
   if (v.bitDepth > 8 && !plan.out10) return false;
   return plan.codec === v.codec;
@@ -280,7 +280,8 @@ function buildPlan(item, settings, caps, lane) {
   const v = p.video;
   if (!v) return { error: 'This file has no video track. Use the Audio tab instead.' };
   // Overwriting: keep each file's own format, so clip.mov stays clip.mov and cannot collide with a clip.mp4 beside it
-  const own = SAME_FORMAT[String(item.path).split('.').pop().toLowerCase()];
+  const pStr = String(item.path || ''), dot = pStr.lastIndexOf('.'), sep = Math.max(pStr.lastIndexOf('/'), pStr.lastIndexOf('\\'));
+  const own = dot > sep + 1 ? SAME_FORMAT[pStr.slice(dot + 1).toLowerCase()] : null;
   const keptFormat = s.outMode === 'replace' && s.sameFormat && !!own && own !== s.container;
   const c = keptFormat ? own : s.container;
   let codec = s.vcodec;

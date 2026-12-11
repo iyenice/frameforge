@@ -3,7 +3,7 @@ const call = (ch) => (...a) => ipcRenderer.invoke(ch, ...a);
 contextBridge.exposeInMainWorld('FF', {
   init: call('init'), addPaths: call('add-paths'), pickFiles: call('pick-files'), pickFolder: call('pick-folder'),
   pickOutDir: call('pick-outdir'), preview: call('preview'), start: call('start'), cancel: call('cancel'),
-  saveSettings: call('save-settings'), detect: call('detect'), reveal: call('reveal'), openLog: call('open-log'), openFfDir: call('open-ffdir'), undo: call('undo'), ffCheck: call('ff-check'), ffPage: call('ff-page'), watch: call('watch'),
+  saveSettings: call('save-settings'), detect: call('detect'), reveal: call('reveal'), openLog: call('open-log'), openFfDir: call('open-ffdir'), undo: call('undo'), ffCheck: call('ff-check'), ffUpgrade: call('ff-upgrade'), ffPage: call('ff-page'), watch: call('watch'),
   pathOf: (f) => webUtils.getPathForFile(f),
   on: (ch, fn) => ipcRenderer.on(ch, (_e, d) => fn(d)),
 });

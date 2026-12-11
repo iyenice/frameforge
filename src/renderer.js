@@ -127,7 +127,30 @@ function renderChips() {
     box.append(chip);
   }
   const sw = c.enc ? [['libx264', 'x264'], ['libx265', 'x265'], [c.enc.includes('libsvtav1') ? 'libsvtav1' : 'libaom-av1', 'AV1']].filter((x) => c.enc.includes(x[0])).map((x) => x[1]) : [];
-  if (S.ffUpdate && S.ffUpdate.newer) { const u = el('span', 'chip wait upd', `ffmpeg ${S.ffUpdate.latest} available`); u.title = `You have ${S.ffUpdate.current}. Click to open the download page and the ffmpeg folder.`; u.dataset.upd = '1'; box.append(u); }
+  if (S.ffUpgrade && !['done', 'error', 'deferred'].includes(S.ffUpgrade.stage)) {
+    const u = S.ffUpgrade;
+    const verb = u.mode === 'install' ? 'Downloading' : 'Updating';
+    const lbl = u.stage === 'downloading'
+      ? `${verb} ffmpeg${u.version ? ' ' + u.version : ''}…${u.pct != null ? ' ' + u.pct + '%' : ''}`
+      : u.stage === 'verifying' ? `Verifying ffmpeg${u.version ? ' ' + u.version : ''}…`
+      : u.stage === 'extracting' ? `Extracting ffmpeg${u.version ? ' ' + u.version : ''}…`
+      : u.stage === 'testing' ? `Testing ffmpeg${u.version ? ' ' + u.version : ''}…`
+      : `Installing ffmpeg${u.version ? ' ' + u.version : ''}…`;
+    const chip = el('span', 'chip wait upd', lbl.trim());
+    chip.title = 'Downloading and installing the latest ffmpeg release';
+    chip.dataset.upd = 'busy';
+    box.append(chip);
+  } else if (S.ffChecked && !S.ffmpeg) {
+    const u = el('span', 'chip wait upd', 'Download ffmpeg');
+    u.title = 'ffmpeg is missing. Click to download and install the latest ffmpeg release automatically.';
+    u.dataset.upd = 'upgrade';
+    box.append(u);
+  } else if (S.ffUpdate && S.ffUpdate.newer) {
+    const u = el('span', 'chip wait upd', `Update to ffmpeg ${S.ffUpdate.latest}`);
+    u.title = `You have ${S.ffUpdate.current}. Click to download and install ffmpeg ${S.ffUpdate.latest} automatically.`;
+    u.dataset.upd = 'upgrade';
+    box.append(u);
+  }
   box.append(el('span', 'chip on', 'CPU' + (sw.length ? ': ' + sw.join(' · ') : '')));
 }
 
@@ -241,15 +264,34 @@ function refreshUi() {
   for (const b of $$('.bq')) b.style.display = st.mode === 'video' ? '' : 'none';
 }
 
+function upgradeProgressText(u) {
+  if (!u) return '';
+  const v = u.version ? ' ' + u.version : '';
+  if (u.stage === 'downloading') {
+    const sz = u.totalMB ? ` (${u.receivedMB} / ${u.totalMB} MB)` : u.receivedMB ? ` (${u.receivedMB} MB)` : '';
+    return `Downloading ffmpeg${v}…${u.pct != null ? ' ' + u.pct + '%' : ''}${sz}`;
+  }
+  if (u.stage === 'verifying') return `Verifying SHA-256 for ffmpeg${v}…`;
+  if (u.stage === 'extracting') return `Extracting ffmpeg${v}…`;
+  if (u.stage === 'testing') return `Testing ffmpeg${v}…`;
+  if (u.stage === 'installing') return `Installing ffmpeg${v}…`;
+  if (u.stage === 'done') return `Updated to ffmpeg${v}`;
+  if (u.stage === 'error') return `ffmpeg download failed: ${u.error || 'unknown error'}`;
+  return '';
+}
+
 function updateFooter() {
   const ok = S.items.filter((i) => i.probe);
   const p = pending();
+  const upgBusy = !!(S.ffUpgrade && !['done', 'error', 'deferred'].includes(S.ffUpgrade.stage));
+  const ffMissing = !!(S.ffChecked && !S.ffmpeg);
   const go = $('#go');
   go.textContent = S.running ? 'Cancel' : p.length ? `Start (${p.length})` : 'Start';
   go.classList.toggle('stop', S.running);
-  go.disabled = !S.running && !p.length;
+  go.disabled = !S.running && (!p.length || ffMissing);
   $('#clearAll').disabled = $('#clearDone').disabled = S.running;
   $('#undoBtn').hidden = !S.undoCount || S.running;
+  if ($('#ffUpgrade')) $('#ffUpgrade').disabled = S.running || upgBusy;
   let total = 0;
   if (S.batch) {
     const ids = S.batch.ids; let sum = 0;
@@ -261,7 +303,9 @@ function updateFooter() {
     const done = ok.filter((i) => i.state === 'done' && i.doneMode !== 'audio');
     const inB = done.reduce((a, i) => a + i.probe.size, 0), outB = done.reduce((a, i) => a + i.outSize, 0);
     const allDone = ok.filter((i) => i.state === 'done').length;
-    $('#summary').textContent = !S.items.length ? (S.ffmpeg || (S.ffChecked ? 'ffmpeg did not start — check the ffmpeg folder' : 'Getting ffmpeg ready…'))
+    $('#summary').textContent = upgBusy ? upgradeProgressText(S.ffUpgrade)
+      : ffMissing ? (S.ffUpgrade && S.ffUpgrade.stage === 'error' ? `ffmpeg download failed (${S.ffUpgrade.error}) — click "Download ffmpeg" above to retry` : 'ffmpeg not installed — click "Download ffmpeg" above to install it')
+      : !S.items.length ? (S.ffmpeg || 'Getting ffmpeg ready…')
       : allDone && !p.length && inB ? `${allDone} done  ·  ${fmtSize(inB)} → ${fmtSize(outB)} (${Math.round((outB / inB - 1) * 100)}%)`
       : `${ok.length} file${ok.length === 1 ? '' : 's'}  ·  ${fmtSize(ok.reduce((a, i) => a + i.probe.size, 0))}` + (allDone ? `  ·  ${allDone} done` : '');
   } else {
@@ -323,7 +367,13 @@ function wire() {
   $('#clearAll').onclick = () => { S.items = []; S.batch = null; renderList(); updatePreview(); };
   $('#go').onclick = start;
   $('#chips').onclick = async (e) => {
-    if (e.target.dataset.upd) return FF.ffPage(); S.caps = { ready: false }; renderChips(); S.caps = await FF.detect(); renderChips(); updatePreview(); };
+    if (e.target.dataset.upd === 'busy') return;
+    if (e.target.dataset.upd === 'upgrade') {
+      const r = await FF.ffUpgrade();
+      if (r && r.error) $('#ffInfo').textContent = 'Upgrade failed: ' + r.error;
+      return;
+    }
+    S.caps = { ready: false }; renderChips(); S.caps = await FF.detect(); renderChips(); updatePreview(); };
   $('#pickOut').onclick = async () => { const d = await FF.pickOutDir(); if (d) { S.settings.outDir = d; writeForm(); settingsChanged(true); } };
   $('#copyCmd').onclick = () => { if (S.cmd) navigator.clipboard.writeText(S.cmd); };
   $('#openLog').onclick = () => FF.openLog();
@@ -331,7 +381,15 @@ function wire() {
   $('#ffCheck').onclick = async () => {
     $('#ffInfo').textContent = 'Checking…';
     const r = await FF.ffCheck(); S.ffUpdate = r; renderChips();
-    $('#ffInfo').textContent = r.error || r.note || (r.newer ? `ffmpeg ${r.latest} is available (you have ${r.current}). Click the chip at the top to get it.` : `ffmpeg ${r.current} is the latest release.`);
+    $('#ffInfo').textContent = r.error || r.note || (r.newer ? `ffmpeg ${r.latest} is available (you have ${r.current}). Click Upgrade ffmpeg or the chip at the top to install it.` : `ffmpeg ${r.current} is the latest release.`);
+  };
+  $('#ffUpgrade').onclick = async () => {
+    $('#ffInfo').textContent = 'Checking for newer ffmpeg…';
+    const r = await FF.ffUpgrade();
+    if (!r) return;
+    if (r.upToDate) $('#ffInfo').textContent = `ffmpeg ${r.current} is already the latest release.`;
+    else if (r.ok) $('#ffInfo').textContent = `Upgraded to ffmpeg ${r.version}  ·  ${r.path}`;
+    else if (r.error) $('#ffInfo').textContent = 'Upgrade failed: ' + r.error;
   };
   const watchLabel = (d) => { $('#watchBtn').textContent = d ? 'Watching: ' + d.split(/[\\/]/).filter(Boolean).pop() + '  ✕' : 'Watch folder: off'; $('#watchBtn').classList.toggle('watching', !!d); $('#watchBtn').title = d ? d + '\nNew videos here are converted with the current settings. Click to stop.' : 'Convert every new video that appears in a folder, while FrameForge is open'; };
   $('#watchBtn').onclick = async () => { readForm(); const r = await FF.watch(!S.watchDir, S.settings); S.watchDir = r.dir; if (r.dir) { S.settings.watchDir = r.dir; settingsChanged(true); } watchLabel(r.dir); };
@@ -415,17 +473,38 @@ function wire() {
   FF.on('queue-done', () => { S.running = false; renderList(); updatePreview(); $('#undoBtn').hidden = !S.undoCount; if (S.watchDir && pending().some((i) => i.state === 'ready')) start(true); });
 }
 
+function applyFfUpgrade(u) {
+  S.ffUpgrade = u;
+  if (!S.settings) return;
+  renderChips(); updateFooter();
+  if (u.stage === 'done') $('#ffInfo').textContent = `Updated to ffmpeg ${u.version}  ·  ${u.path || S.ffmpegPath || ''}`;
+  else if (u.stage === 'error') $('#ffInfo').textContent = `ffmpeg download failed: ${u.error || 'unknown error'}`;
+  else { const txt = upgradeProgressText(u); if (txt) $('#ffInfo').textContent = txt; }
+}
+function applyFfVersion(v) {
+  if (v.path) S.ffmpegPath = v.path;
+  S.ffmpeg = v.ok ? v.line : null;
+  S.ffChecked = true;
+  if (!S.settings) return;
+  $('#ffInfo').textContent = (v.ok ? v.line : 'ffmpeg not installed') + '  ·  ' + S.ffmpegPath;
+  renderChips(); updateFooter();
+}
 function fatal(e) { const m = 'FrameForge could not start: ' + (e && e.message ? e.message : e); const s = document.querySelector('#summary'); if (s) { s.textContent = m; s.style.color = '#ff6b6b'; s.style.whiteSpace = 'normal'; } }
 window.addEventListener('error', (e) => fatal(e.error || e.message));
 window.addEventListener('unhandledrejection', (e) => fatal(e.reason));
 (async function boot() {
   $('#summary').textContent = 'Starting…';
+  FF.on('ff-version', applyFfVersion);
+  FF.on('ff-upgrade', applyFfUpgrade);
   const init = await FF.init();
-  S.settings = init.settings.current; S.presets = init.settings.presets; S.caps = init.caps; S.defaults = init.defaults; S.ffmpeg = init.ffmpeg;
+  S.settings = init.settings.current; S.presets = init.settings.presets; S.caps = init.caps; S.defaults = init.defaults;
+  if (!S.ffChecked) { S.ffmpeg = init.ffmpeg; S.ffChecked = !!init.ffChecked; }
+  if (!S.ffmpegPath) S.ffmpegPath = init.ffmpegPath;
+  if (!S.ffUpgrade && init.ffUpgrade) S.ffUpgrade = init.ffUpgrade;
   $('#ver').textContent = 'v' + init.version;
   S.undoCount = init.undo; $('#undoBtn').hidden = !init.undo;
-  $('#ffInfo').textContent = (init.ffmpeg || 'Reading ffmpeg version…') + '  ·  ' + init.ffmpegPath;
-  FF.on('ff-version', (v) => { S.ffmpeg = v.ok ? v.line : null; S.ffChecked = true; $('#ffInfo').textContent = (v.ok ? v.line : 'ffmpeg did not start') + '  ·  ' + init.ffmpegPath; updateFooter(); });
+  const upgTxt = S.ffUpgrade && !['done', 'deferred'].includes(S.ffUpgrade.stage) ? upgradeProgressText(S.ffUpgrade) : '';
+  $('#ffInfo').textContent = upgTxt || ((S.ffmpeg || (S.ffChecked ? 'ffmpeg not installed' : 'Reading ffmpeg version…')) + '  ·  ' + S.ffmpegPath);
   fillPresets(); writeForm(); refreshUi(); renderChips(); wire(); renderList(); updatePreview();
   window.__ready = true;
 })();

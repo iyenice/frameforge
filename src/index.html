@@ -108,7 +108,7 @@
     <div class="pcol pc">
       <div class="grid2">
         <label>Save to<select data-k="outMode"><option value="subfolder">"converted" folder</option><option value="same">Same folder</option><option value="custom">Chosen folder</option><option value="replace">Overwrite originals</option></select></label>
-        <label class="check" data-if="outMode=replace" title="On: clip.mov is replaced by a new clip.mov, clip.mkv by clip.mkv. Off: every result takes the Format chosen above, so clip.mov becomes clip.mp4."><input type="checkbox" data-k="sameFormat"> Keep each file's format</label>
+        <label class="check" data-if="outMode=replace,mode=video" title="On: clip.mov is replaced by a new clip.mov, clip.mkv by clip.mkv. Off: every result takes the Format chosen above, so clip.mov becomes clip.mp4."><input type="checkbox" data-k="sameFormat"> Keep each file's format</label>
         <label>Name suffix<input type="text" data-k="suffix" placeholder="none" maxlength="40"></label>
         <label title="Convert several files at the same time on the same GPU (does not split across GPUs)">Files at once<select data-k="jobs"><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
       </div>
@@ -118,7 +118,7 @@
       <summary>Command and ffmpeg</summary>
       <label class="row">Extra ffmpeg arguments<input type="text" data-k="extraArgs" placeholder='e.g. -metadata title="Trip"' spellcheck="false"></label>
       <pre id="cmd"></pre>
-      <div class="cmdBtns"><button id="copyCmd" class="ghost small">Copy command</button><button id="openLog" class="ghost small">Open log</button><button id="openFf" class="ghost small">Open ffmpeg folder</button><button id="ffCheck" class="ghost small">Check for newer ffmpeg</button><span id="ffInfo" class="dim"></span></div>
+      <div class="cmdBtns"><button id="copyCmd" class="ghost small">Copy command</button><button id="openLog" class="ghost small">Open log</button><button id="openFf" class="ghost small">Open ffmpeg folder</button><button id="ffCheck" class="ghost small">Check for newer ffmpeg</button><button id="ffUpgrade" class="ghost small" title="Download, verify SHA-256, and install the latest release of ffmpeg">Upgrade ffmpeg</button><label class="check ffAuto" title="Automatically download and install newer ffmpeg releases in the background when idle"><input type="checkbox" data-k="ffAutoUpdate"> Auto-update ffmpeg</label><span id="ffInfo" class="dim"></span></div>
     </details>
     <div id="notes"></div>
   </aside>

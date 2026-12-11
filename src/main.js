@@ -6,6 +6,7 @@ const os = require('os');
 const { spawn, execFile } = require('child_process');
 const B = require('./builder');
 const { parseProbe } = require('./probe');
+const U = require('./updater');
 
 const APP_VERSION = '1.0.0';
 const MEDIA_EXT = new Set(('mp4 m4v mov mkv webm avi wmv flv ts m2ts mts mpg mpeg vob 3gp ogv mxf f4v divx asf dv ' +
@@ -25,9 +26,11 @@ function send(ch, data) { if (win && !win.isDestroyed()) win.webContents.send(ch
 
 // ---------- binaries ----------
 const ffDir = () => path.join(path.dirname(process.execPath), 'ffmpeg');
+const userFfDir = () => path.join(userDir(), 'ffmpeg');
 function findBin(name) {
   const cands = [];
   if (process.env.FRAMEFORGE_BIN) cands.push(path.join(process.env.FRAMEFORGE_BIN, exe(name)));
+  try { cands.push(path.join(userFfDir(), exe(name))); } catch {} // user-writable auto-upgrade location when exe dir is read-only
   cands.push(path.join(ffDir(), exe(name)));           // the user-replaceable folder next to FrameForge.exe
   cands.push(path.join(process.resourcesPath || '', 'bin', exe(name)));
   cands.push(path.join(__dirname, '..', 'resources', 'bin', exe(name)));
@@ -170,8 +173,8 @@ function outputPath(item, s, ext) {
   const srcDir = path.dirname(item.path);
   if (isReplace(s)) { // result takes the original's place (same name, new extension if the format changes)
     const srcExt = path.extname(item.path).slice(1).toLowerCase();
-    // same format as the original (.MOV, .m4v ...): take its exact name, extension included
-    if (srcExt === ext || (srcExt === 'm4v' && ext === 'mp4')) return item.path;
+    // same format as the original (.MOV, or .m4v when keeping each file's format): take its exact name, extension included
+    if (srcExt === ext || (s.sameFormat && srcExt === 'm4v' && ext === 'mp4')) return item.path;
     const same = path.join(srcDir, path.basename(item.path, path.extname(item.path)) + '.' + ext);
     if (same.toLowerCase() === item.path.toLowerCase() || !(reserved.has(same.toLowerCase()) || fs.existsSync(same))) return same;
   }
@@ -484,23 +487,114 @@ async function undoReplace() {
   return { restored, failed: failed.map((f) => path.basename(f.original) + ': ' + f.error), restoredPaths };
 }
 
-// ---------- newer ffmpeg available? ----------
-const FF_VER_URL = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.ver';
+// ---------- newer ffmpeg available & automatic upgrade ----------
 const FF_PAGE = 'https://www.gyan.dev/ffmpeg/builds/';
-let ffVersionLine = '', ffVersionPromise = null;
-function newer(a, b) { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < Math.max(x.length, y.length); i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; }
-async function checkFfmpegUpdate() {
+let ffVersionLine = '', ffVersionPromise = null, ffChecked = false, ffMissing = false;
+let upgrading = false, swapping = false, upgradeAbort = null, deferredUpgrade = null, lastFfUpgrade = null;
+const failedAutoVersions = new Set();
+
+function ffFetch(url, opts) { return net.fetch(url, opts); }
+function sendUpgrade(p) { lastFfUpgrade = p; send('ff-upgrade', p); }
+
+async function checkFfmpegUpdate(autoTrigger) {
   if (ffVersionPromise) await ffVersionPromise;
-  const cur = (/ffmpeg version n?(\d+(?:\.\d+)+)/.exec(ffVersionLine) || [])[1];
+  const cur = U.parseVersion(ffVersionLine);
+  if (ffMissing) return { current: null, missing: true, note: 'ffmpeg is not installed yet.' };
   if (!cur) return { current: null, note: 'This ffmpeg is a development build; its version cannot be compared.' };
   try {
-    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 10000);
-    const res = await net.fetch(FF_VER_URL, { signal: ctl.signal }); clearTimeout(to);
-    const latest = (await res.text()).trim();
-    if (!res.ok || !/^\d+(\.\d+)+$/.test(latest)) throw new Error('unexpected answer');
-    const out = { current: cur, latest, newer: newer(latest, cur) };
-    log('ffmpeg update check: ' + JSON.stringify(out)); send('ff-update', out); return out;
+    const rel = await U.fetchLatestRelease({ fetchFn: ffFetch, env: process.env });
+    const out = { current: cur, latest: rel.latest, newer: U.newer(rel.latest, cur), source: rel.source };
+    log('ffmpeg update check: ' + JSON.stringify(out)); send('ff-update', out);
+    if (out.newer && autoTrigger && isWin && settings && settings.current.ffAutoUpdate !== false && !process.env.FRAMEFORGE_SELFTEST && !failedAutoVersions.has(rel.latest)) {
+      if (busy || running.size) {
+        deferredUpgrade = rel;
+        log('ffmpeg auto-upgrade deferred until queue finishes: ' + rel.latest);
+      } else if (!upgrading) {
+        runFfmpegUpgrade(rel, true);
+      }
+    }
+    return out;
   } catch (e) { log('ffmpeg update check failed: ' + e.message); return { current: cur, error: 'Could not reach gyan.dev to check.' }; }
+}
+
+async function runFfmpegUpgrade(releaseInfo, isAuto, opts) {
+  const isInstall = !!(ffMissing || (opts && opts.install));
+  const mode = isInstall ? 'install' : 'upgrade';
+  if (!isWin && !process.env.FRAMEFORGE_FF_URL) {
+    return { ok: false, error: 'Automatic ffmpeg download is supported on Windows builds only.' };
+  }
+  if (upgrading) return { ok: false, error: 'An ffmpeg download is already in progress.' };
+  if (busy || running.size) {
+    if (isAuto && releaseInfo) deferredUpgrade = releaseInfo;
+    return { ok: false, error: 'Wait until the current conversion finishes before upgrading ffmpeg.' };
+  }
+  if (ffVersionPromise && !isInstall) await ffVersionPromise;
+  const cur = U.parseVersion(ffVersionLine);
+  upgrading = true;
+  upgradeAbort = new AbortController();
+  const signal = upgradeAbort.signal;
+  let targetVersion = releaseInfo && releaseInfo.latest ? releaseInfo.latest : null;
+  try {
+    if (!isInstall && !cur && isAuto && ffVersionLine) {
+      return { ok: false, error: 'Development ffmpeg build skipped by auto-update.' };
+    }
+    const rel = releaseInfo || await U.fetchLatestRelease({ fetchFn: ffFetch, env: process.env, signal });
+    targetVersion = rel.latest;
+    if (!isInstall && cur && !U.newer(rel.latest, cur)) {
+      const up = { current: cur, latest: rel.latest, newer: false };
+      send('ff-update', up);
+      return { ok: true, upToDate: true, current: cur, latest: rel.latest };
+    }
+    const hasUserFf = !process.env.FRAMEFORGE_BIN && fs.existsSync(path.join(userFfDir(), exe('ffmpeg')));
+    const targetDir = hasUserFf
+      ? U.pickTargetDir({ envBin: userFfDir(), exeFfDir: ffDir(), userFfDir: userFfDir() })
+      : U.pickTargetDir({ envBin: process.env.FRAMEFORGE_BIN, exeFfDir: ffDir(), userFfDir: userFfDir() });
+    if (!targetDir) throw new Error('No writable folder available to install ffmpeg.');
+    log(`ffmpeg ${mode} start (${isAuto ? 'auto' : 'manual'}): ${cur || (isInstall ? 'missing' : 'unknown')} -> ${rel.latest} into ${targetDir}`);
+    const res = await U.upgradeFfmpeg({
+      release: rel,
+      targetDir,
+      fetchFn: ffFetch,
+      runFn: run,
+      moveFile,
+      signal,
+      env: process.env,
+      onProgress: (p) => sendUpgrade(Object.assign({ mode }, p)),
+      beforeInstall: () => { if (busy || running.size) return false; swapping = true; return true; },
+    });
+    if (res.deferred) {
+      if (isAuto) deferredUpgrade = rel;
+      sendUpgrade({ stage: 'deferred', mode, version: rel.latest });
+      log('ffmpeg upgrade swap deferred because a conversion started during download');
+      return { ok: false, deferred: true, error: 'Conversion started during download; upgrade will retry when idle.' };
+    }
+    FFMPEG = res.ffmpegPath;
+    FFPROBE = res.ffprobePath;
+    ffVersionLine = res.ffmpegLine;
+    ffChecked = true;
+    ffMissing = false;
+    swapping = false;
+    ffVersionPromise = Promise.resolve();
+    const cleanLine = ffVersionLine.replace(/ Copyright.*/, '');
+    send('ff-version', { line: cleanLine, ok: true, missing: false, path: FFMPEG });
+    send('ff-update', { current: res.version, latest: res.version, newer: false });
+    for (const k of Object.keys(pathStats)) delete pathStats[k];
+    capsPromise = detectHardware(true);
+    await capsPromise;
+    sendUpgrade({ stage: 'done', mode, version: res.version, path: FFMPEG });
+    log(`ffmpeg ${mode} complete: ${res.version} at ${FFMPEG}`);
+    return { ok: true, mode, version: res.version, path: FFMPEG };
+  } catch (e) {
+    if (isAuto) failedAutoVersions.add(targetVersion || '__missing__');
+    const msg = e && e.name === 'AbortError' ? 'Download timed out or was cancelled.' : (e && e.message) || 'Download failed.';
+    log(`ffmpeg ${mode} failed: ` + msg);
+    sendUpgrade({ stage: 'error', mode, version: targetVersion, error: msg });
+    return { ok: false, error: msg };
+  } finally {
+    swapping = false;
+    upgrading = false;
+    upgradeAbort = null;
+  }
 }
 
 // ---------- watch folder (while the app is open) ----------
@@ -550,6 +644,14 @@ function watchTouch(f) {
 
 async function runJob(job, lane) {
   const item = job.item; let s = activeSettings, auto = null;
+  // Skip already-converted files before running any sample quality search (saves 30-90s on 4K re-runs).
+  if (item.probe && item.probe.ffTag) {
+    const pre = B.buildPlan(item, s, caps, lane);
+    if (!pre.error && B.alreadyConverted(activeSettings, item, pre)) {
+      log(`#${job.id} already converted by FrameForge; left as it is`);
+      return send('job', { id: job.id, state: 'done', pct: 100, label: '–', outPath: item.path, outSize: item.probe.size, seconds: 0, notes: pre.notes, fellBack: [], kept: 'already converted by FrameForge' });
+    }
+  }
   const byScore = s.mode === 'video' && (s.rateMode === 'vmaf' || (s.rateMode === 'quality' && s.scoreSearch && s.quality !== 'custom'));
   if (byScore) {
     auto = await findQuality(job, item, s, lane);
@@ -639,7 +741,7 @@ async function runJob(job, lane) {
 }
 
 async function startQueue(items, s, auto) {
-  if (busy || queue.length || running.size) return false;
+  if (busy || queue.length || running.size || ffMissing || swapping) return false;
   busy = true;
   activeSettings = Object.assign({}, B.DEFAULTS, s);
   cancelled = false;
@@ -664,6 +766,11 @@ async function startQueue(items, s, auto) {
     busy = false;
     activeWorkers = 1;
     if (blocker != null) { powerSaveBlocker.stop(blocker); blocker = null; }
+    if (deferredUpgrade && !cancelled && !upgrading) {
+      const rel = deferredUpgrade;
+      deferredUpgrade = null;
+      setTimeout(() => runFfmpegUpgrade(rel, true), 500);
+    }
   }
 }
 function cancelAll() {
@@ -685,14 +792,27 @@ function wireIpc() {
   ipcMain.handle('init', async () => {
     // never make the window wait for ffmpeg: on a fresh unzip the virus scanner can hold ffmpeg.exe for many seconds
     if (!ffVersionPromise) {
-      ffVersionPromise = run(FFMPEG, ['-hide_banner', '-version'], 60000).then((v) => {
+      ffVersionPromise = Promise.all([
+        run(FFMPEG, ['-hide_banner', '-version'], 60000),
+        run(FFPROBE, ['-hide_banner', '-version'], 30000),
+      ]).then(([v, p]) => {
+        const bothOk = !!(v.ok && p.ok);
         ffVersionLine = v.ok ? v.stdout.split(/\r?\n/)[0] || '' : '';
-        send('ff-version', { line: ffVersionLine.replace(/ Copyright.*/, ''), ok: v.ok });
-        if (v.ok && settings.current.ffCheck !== false && !process.env.FRAMEFORGE_SELFTEST && Date.now() - (settings.lastFfCheck || 0) > 20 * 3600 * 1000) { settings.lastFfCheck = Date.now(); saveSettings(); setTimeout(checkFfmpegUpdate, 3000); }
+        ffChecked = true;
+        ffMissing = !bothOk;
+        send('ff-version', { line: ffVersionLine.replace(/ Copyright.*/, ''), ok: bothOk, missing: ffMissing, path: FFMPEG });
+        if (ffMissing) {
+          if ((isWin || process.env.FRAMEFORGE_FF_URL) && !process.env.FRAMEFORGE_SELFTEST && !failedAutoVersions.has('__missing__')) {
+            log('ffmpeg/ffprobe missing at startup; starting automatic in-app download');
+            runFfmpegUpgrade(null, true, { install: true });
+          }
+        } else if (settings.current.ffCheck !== false && !process.env.FRAMEFORGE_SELFTEST && Date.now() - (settings.lastFfCheck || 0) > 20 * 3600 * 1000) {
+          settings.lastFfCheck = Date.now(); saveSettings(); setTimeout(() => checkFfmpegUpdate(true), 3000);
+        }
       });
     }
     loadUndo();
-    return { undo: undoLog.entries.length, settings, caps, version: APP_VERSION, ffmpeg: ffVersionLine ? ffVersionLine.replace(/ Copyright.*/, '') : null, defaults: B.DEFAULTS, ffmpegPath: FFMPEG };
+    return { undo: undoLog.entries.length, settings, caps, version: APP_VERSION, ffmpeg: ffVersionLine ? ffVersionLine.replace(/ Copyright.*/, '') : null, ffChecked, ffMissing, ffUpgrade: lastFfUpgrade, defaults: B.DEFAULTS, ffmpegPath: FFMPEG };
   });
   ipcMain.handle('add-paths', (_e, paths) => addPaths(paths));
   ipcMain.handle('pick-files', async () => {
@@ -710,8 +830,9 @@ function wireIpc() {
   });
   ipcMain.handle('preview', (_e, item, s) => previewFor(item, s));
   ipcMain.handle('undo', () => undoReplace());
-  ipcMain.handle('ff-check', async () => { const r = await checkFfmpegUpdate(); return r; });
-  ipcMain.handle('ff-page', () => { shell.openExternal(FF_PAGE); shell.openPath(fs.existsSync(ffDir()) ? ffDir() : path.dirname(FFMPEG)); });
+  ipcMain.handle('ff-check', async () => { const r = await checkFfmpegUpdate(false); return r; });
+  ipcMain.handle('ff-upgrade', async () => runFfmpegUpgrade(null, false));
+  ipcMain.handle('ff-page', () => { shell.openExternal(FF_PAGE); const d = path.dirname(FFMPEG); shell.openPath(d && fs.existsSync(d) ? d : ffDir()); });
   ipcMain.handle('watch', async (_e, on, s) => {
     if (!on) { stopWatch(); return { dir: '' }; }
     const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'], title: 'Folder to watch', defaultPath: (s && s.watchDir) || undefined });
@@ -725,7 +846,7 @@ function wireIpc() {
     startWatch(r.filePaths[0]); watchReplaceOk = replaceMode; return { dir: watchDir };
   });
   ipcMain.handle('start', (_e, items, s, auto) => {
-    if (busy || queue.length || running.size) return false;
+    if (busy || queue.length || running.size || ffMissing || swapping) return false;
     if (s && s.outMode === 'replace' && s.mode !== 'audio' && !process.env.FRAMEFORGE_SELFTEST && !(auto && watchReplaceOk && watcher)) {
       const c = dialog.showMessageBoxSync(win, { type: 'warning', buttons: ['Cancel', 'Overwrite originals'], defaultId: 0, cancelId: 0,
         message: `Overwrite ${items.length} original file${items.length === 1 ? '' : 's'}?`,
@@ -740,7 +861,7 @@ function wireIpc() {
   ipcMain.handle('detect', () => { for (const k of Object.keys(pathStats)) delete pathStats[k]; capsPromise = detectHardware(true); return capsPromise; });
   ipcMain.handle('reveal', (_e, p) => { if (p && fs.existsSync(p)) shell.showItemInFolder(p); });
   ipcMain.handle('open-log', () => shell.openPath(logFile()));
-  ipcMain.handle('open-ffdir', () => shell.openPath(fs.existsSync(ffDir()) ? ffDir() : path.dirname(FFMPEG)));
+  ipcMain.handle('open-ffdir', () => { const d = path.dirname(FFMPEG); shell.openPath(d && fs.existsSync(d) ? d : ffDir()); });
 }
 
 function createWindow() {
@@ -770,5 +891,5 @@ else {
     if (process.env.FRAMEFORGE_WATCH) setTimeout(() => startWatch(process.env.FRAMEFORGE_WATCH), 1500); // tests only
     if (process.env.FRAMEFORGE_SELFTEST) require('./selftest')(win, app);
   });
-  app.on('window-all-closed', () => { cancelAll(); stopWatch(); app.quit(); });
+  app.on('window-all-closed', () => { if (upgradeAbort) { try { upgradeAbort.abort(); } catch {} } cancelAll(); stopWatch(); app.quit(); });
 }

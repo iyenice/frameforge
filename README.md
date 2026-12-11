@@ -13,7 +13,7 @@ A daily-use FFmpeg front end for Windows with NVIDIA (NVENC/CUDA) and Intel (Qui
 - **Skips files that do not shrink,** and never converts its own output a second time with the same codec.
 - **Overwrite originals safely.** Results are verified, originals go to the Recycle Bin (or a `FrameForge originals` folder on drives without one), and **Undo overwrite** brings them back.
 - **Watch folder,** trim, target file size, fixed bitrate, 10-bit and HDR transfer kept for HEVC/AV1, deinterlacing, phone metadata (location, camera, dates) kept.
-- **Replaceable ffmpeg.** FrameForge reads what the ffmpeg build in its `ffmpeg` folder can do and adapts.
+- **Automatic ffmpeg updates.** FrameForge checks for newer `gyan.dev` Windows releases (with GitHub Releases fallback), verifies the SHA-256 checksum, tests the new binaries before swapping, and hot-reloads encoders without restarting. You can also drop your own `ffmpeg` build into the `ffmpeg` folder and FrameForge adapts.
 
 ![Advanced mode](docs/advanced.png)
 
@@ -53,7 +53,7 @@ FrameForge is a plain Electron app with no bundler:
 | `src/builder.js` | Pure function: probed file + settings + detected hardware → ffmpeg command lines |
 | `src/main.js` | Runs jobs, hardware detection, quality search, overwrite/undo, watch folder |
 | `src/renderer.js`, `index.html`, `styles.css` | The window |
-| `src/probe.js`, `src/recycle.js` | ffprobe parsing; Windows Recycle Bin lookup for Undo |
+| `src/probe.js`, `src/recycle.js`, `src/updater.js` | ffprobe parsing; Windows Recycle Bin lookup for Undo; automatic ffmpeg download & upgrade |
 
 ## Status
 

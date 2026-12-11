@@ -1,4 +1,4 @@
-import json, os, shutil, subprocess, hashlib, time
+import json, os, shutil, subprocess, hashlib, sys, time
 HERE=os.path.dirname(os.path.abspath(__file__)); APP=os.path.dirname(HERE); ORI='FrameForge originals'
 SRC=os.environ['LIBRARY']  # a folder of your own videos; they are copied, never changed
 D=os.environ.get('WORK','/tmp/lib'); ELECTRON=os.environ.get('ELECTRON', os.path.join(APP,'node_modules','.bin','electron'))
@@ -56,4 +56,6 @@ ok('second run over the same folder converts nothing again', all(x.get('kept') f
 t3=tree(D+'/in')
 ok('undo (after a restart of the app): every original back under its own name, byte for byte', all(os.path.exists(os.path.join(D,'in',k)) and md5(os.path.join(D,'in',k))==h for k,h in before.items()), [k for k,h in before.items() if not os.path.exists(os.path.join(D,'in',k))])
 ok('after undo the folder is exactly as it started', t3==sorted(names), [k for k in t3 if k not in names])
-open(D+'/report.txt','w').write('\n'.join(out)+'\n'); print('\n'.join(out))
+with open(D+'/report.txt','w') as f: f.write('\n'.join(out)+'\n')
+print('\n'.join(out))
+sys.exit(1 if any(line.startswith('FAIL') for line in out) else 0)

@@ -236,6 +236,7 @@ t('overwrite with "keep each file\'s format" on: .mov stays MOV, .mkv stays MKV,
   assert.strictEqual(B.buildPlan(hevc, R, NONE).ext, 'mkv'); assert.strictEqual(B.buildPlan(h264, R, NONE).ext, 'mp4');
   assert.strictEqual(B.buildPlan(inter, R, NONE).ext, 'mp4', '.ts has no kept format'); assert.strictEqual(B.buildPlan(rot, Object.assign({}, R, { sameFormat: false }), NONE).ext, 'mp4');
   assert.strictEqual(B.buildPlan(rot, { vcodec: 'hevc', container: 'mp4' }, NONE).ext, 'mp4', 'only when overwriting');
+  assert.strictEqual(B.buildPlan(Object.assign({}, h264, { path: 'mov' }), R, NONE).ext, 'mp4', 'extensionless name "mov" is not treated as .mov');
 });
 t('overwrite into MOV really produces a MOV with the original audio', () => { const r = convert(rot, { outMode: 'replace', vcodec: 'hevc', container: 'mp4', sameFormat: true }); assert.strictEqual(r.plan.ext, 'mov'); assert.strictEqual(r.p.video.codec, 'hevc'); assert.strictEqual(r.p.audio[0].codec, 'aac'); });
 t('phone tags (place, camera) survive into MP4 and MOV', () => {
@@ -258,6 +259,7 @@ t('sample testing is opt-in: one fast pass by default, skip-non-shrinking stays 
 t('a converted file is marked, and a marked file is not converted again with the same codec', () => {
   const r = convert(h264, { vcodec: 'hevc', container: 'mp4', speed: 'fast' }); assert(r.p.ffTag, 'mp4 carries the mark');
   const k = convert(h264, { vcodec: 'hevc', container: 'mkv', speed: 'fast' }); assert(k.p.ffTag, 'mkv carries the mark');
+  const m = convert(h264, { vcodec: 'hevc', container: 'mov', speed: 'fast' }); assert(m.p.ffTag, 'mov carries the mark');
   assert(!h264.probe.ffTag);
   const it = { path: r.out, probe: r.p, trim: { start: '', end: '' } };
   const same = { vcodec: 'hevc', container: 'mp4' };
@@ -265,6 +267,12 @@ t('a converted file is marked, and a marked file is not converted again with the
   assert.strictEqual(B.alreadyConverted({ vcodec: 'h264' }, it, B.buildPlan(it, { vcodec: 'h264' }, NONE)), false, 'another codec is a real request');
   assert.strictEqual(B.alreadyConverted(Object.assign({ resolution: '480' }, same), it, B.buildPlan(it, Object.assign({ resolution: '480' }, same), NONE)), false, 'so is a resize');
   assert.strictEqual(B.alreadyConverted(Object.assign({ smart: false }, same), it, B.buildPlan(it, Object.assign({ smart: false }, same), NONE)), false, 'and switching the skip off');
+  assert.strictEqual(B.alreadyConverted(Object.assign({ fps: '24' }, same), it, B.buildPlan(it, Object.assign({ fps: '24' }, same), NONE)), false, 'and lowering frame rate');
+  assert.strictEqual(B.alreadyConverted(Object.assign({ rateMode: 'size', targetMB: 1 }, same), it, B.buildPlan(it, Object.assign({ rateMode: 'size', targetMB: 1 }, same), NONE)), false, 'and target file size');
+  assert.strictEqual(B.alreadyConverted(Object.assign({ rateMode: 'bitrate', bitrateK: 1000 }, same), it, B.buildPlan(it, Object.assign({ rateMode: 'bitrate', bitrateK: 1000 }, same), NONE)), false, 'and fixed bitrate');
+  assert.strictEqual(B.alreadyConverted(Object.assign({ rateMode: 'vmaf', targetVmaf: 90 }, same), it, B.buildPlan(it, Object.assign({ rateMode: 'vmaf', targetVmaf: 90 }, same), NONE)), false, 'and target VMAF');
+  assert.strictEqual(B.alreadyConverted(Object.assign({ quality: 'custom', customQ: 30 }, same), it, B.buildPlan(it, Object.assign({ quality: 'custom', customQ: 30 }, same), NONE)), false, 'and custom CQ');
+  assert.strictEqual(B.alreadyConverted(same, Object.assign({}, it, { trim: { start: '1', end: '3' } }), B.buildPlan(Object.assign({}, it, { trim: { start: '1', end: '3' } }), same, NONE)), false, 'and trim');
   assert.strictEqual(B.alreadyConverted(same, h264, B.buildPlan(h264, same, NONE)), false);
 });
 t('package.json version matches main.js APP_VERSION', () => {
@@ -296,6 +304,155 @@ for (const [it, s] of [[h264, { vcodec: 'hevc', resolution: '720' }], [inter, { 
     t(`${a.label} [${s.vcodec}]: ${note}`, () => { assert.deepStrictEqual(bad, []); });
   }
 }
-try { fs.rmSync(OUT, { recursive: true, force: true }); } catch {}
-console.log(`\n${pass} passed, ${fail} failed`);
-process.exit(fail ? 1 : 0);
+const ta = async (name, fn) => { try { await fn(); pass++; console.log('  ok  ' + name); } catch (e) { fail++; console.log('FAIL  ' + name + '\n      ' + String(e.message).split('\n').slice(0, 6).join('\n      ')); } };
+(async () => {
+  const U = require('../src/updater');
+  const http = require('http');
+  const crypto = require('crypto');
+  console.log('ffmpeg updater');
+  t('updater helpers: parseVersion, newer, parseSha256, DEFAULTS.ffAutoUpdate', () => {
+    assert.strictEqual(B.DEFAULTS.ffAutoUpdate, true);
+    assert.strictEqual(U.parseVersion('ffmpeg version 9.0.2-essentials_build-www.gyan.dev'), '9.0.2');
+    assert.strictEqual(U.parseVersion('ffmpeg version n9.1 Copyright (c)'), '9.1');
+    assert.strictEqual(U.parseVersion('ffmpeg version git-2026-01-01'), null);
+    assert.strictEqual(U.newer('9.1', '9.0.2'), true);
+    assert.strictEqual(U.newer('9.0.2', '9.1'), false);
+    assert.strictEqual(U.newer('9.1.0', '9.1'), false);
+    assert.strictEqual(U.newer('10.0', '9.9.9'), true);
+    const hex = 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd';
+    assert.strictEqual(U.parseSha256(hex), hex);
+    assert.strictEqual(U.parseSha256('sha256:' + hex.toUpperCase()), hex);
+    assert.strictEqual(U.parseSha256(hex + '  ffmpeg-9.1-essentials_build.zip\n'), hex);
+    assert.strictEqual(U.parseSha256('not-a-hash'), null);
+  });
+
+  // Build a realistic nested zip fixture (ffmpeg-9.1/bin/ffmpeg(.exe), ffprobe(.exe), doc/readme.txt)
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const zipSrc = path.join(OUT, 'zip-src');
+  const zipBin = path.join(zipSrc, 'ffmpeg-9.1', 'bin');
+  const zipDoc = path.join(zipSrc, 'ffmpeg-9.1', 'doc');
+  fs.mkdirSync(zipBin, { recursive: true });
+  fs.mkdirSync(zipDoc, { recursive: true });
+  const newFf = Buffer.from('NEW-FFMPEG-9.1-BINARY-DATA');
+  const newFp = Buffer.from('NEW-FFPROBE-9.1-BINARY-DATA');
+  fs.writeFileSync(path.join(zipBin, 'ffmpeg' + ext), newFf);
+  fs.writeFileSync(path.join(zipBin, 'ffprobe' + ext), newFp);
+  fs.writeFileSync(path.join(zipDoc, 'readme.txt'), 'ignore me');
+  const zipFile = path.join(OUT, 'ffmpeg-9.1.zip');
+  if (process.platform === 'win32') {
+    const ps = `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:ZSRC, $env:ZDST)`;
+    const zr = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { env: Object.assign({}, process.env, { ZSRC: zipSrc, ZDST: zipFile }), encoding: 'utf8' });
+    assert.strictEqual(zr.status, 0, 'failed creating test zip: ' + zr.stderr);
+  } else {
+    const py = 'import os,sys,zipfile\nwith zipfile.ZipFile(sys.argv[2],"w") as z:\n for r,_,fs in os.walk(sys.argv[1]):\n  for f in fs:\n   p=os.path.join(r,f); z.write(p,os.path.relpath(p,sys.argv[1]))\n';
+    const zr = spawnSync('python3', ['-c', py, zipSrc, zipFile], { encoding: 'utf8' });
+    assert.strictEqual(zr.status, 0, 'failed creating test zip: ' + zr.stderr);
+  }
+  const zipBuf = fs.readFileSync(zipFile);
+  const goodSha = crypto.createHash('sha256').update(zipBuf).digest('hex');
+  let serveSha = goodSha;
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/ver') { res.writeHead(200); res.end('9.1\n'); }
+    else if (req.url === '/sha') { res.writeHead(200); res.end(serveSha + '  ffmpeg-9.1.zip\n'); }
+    else if (req.url === '/zip') { res.writeHead(200, { 'Content-Length': String(zipBuf.length) }); res.end(zipBuf); }
+    else { res.writeHead(404); res.end('not found'); }
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+  const customEnv = { FRAMEFORGE_FF_VER_URL: baseUrl + '/ver', FRAMEFORGE_FF_URL: baseUrl + '/zip', FRAMEFORGE_FF_SHA_URL: baseUrl + '/sha' };
+  const okRun = async (bin) => {
+    const isProbe = /ffprobe/i.test(path.basename(bin));
+    return { ok: true, code: 0, stdout: `${isProbe ? 'ffprobe' : 'ffmpeg'} version 9.1-essentials_build\n`, stderr: '' };
+  };
+
+  try {
+    await ta('updater fresh install into empty dir (missing ffmpeg first-run path)', async () => {
+      const targetDir = path.join(OUT, 'upg-fresh');
+      const r = await U.upgradeFfmpeg({ targetDir, env: customEnv, runFn: okRun });
+      assert.strictEqual(r.ok, true);
+      assert.strictEqual(r.version, '9.1');
+      assert.ok(fs.readFileSync(path.join(targetDir, 'ffmpeg' + ext)).equals(newFf), 'ffmpeg installed fresh');
+      assert.ok(fs.readFileSync(path.join(targetDir, 'ffprobe' + ext)).equals(newFp), 'ffprobe installed fresh');
+      assert.strictEqual(fs.existsSync(path.join(targetDir, 'ffmpeg' + ext + '.old')), false, 'no .old on fresh install');
+    });
+
+    await ta('updater end-to-end: download, SHA-256 verify, extract only ffmpeg/ffprobe, self-test, swap', async () => {
+      const targetDir = path.join(OUT, 'upg-ok');
+      fs.mkdirSync(targetDir, { recursive: true });
+      fs.writeFileSync(path.join(targetDir, 'ffmpeg' + ext), 'OLD-FF');
+      fs.writeFileSync(path.join(targetDir, 'ffprobe' + ext), 'OLD-FP');
+      const stages = [];
+      const r = await U.upgradeFfmpeg({ targetDir, env: customEnv, runFn: okRun, onProgress: (p) => stages.push(p.stage) });
+      assert.strictEqual(r.ok, true);
+      assert.strictEqual(r.version, '9.1');
+      assert.ok(fs.readFileSync(path.join(targetDir, 'ffmpeg' + ext)).equals(newFf), 'ffmpeg replaced');
+      assert.ok(fs.readFileSync(path.join(targetDir, 'ffprobe' + ext)).equals(newFp), 'ffprobe replaced');
+      assert.strictEqual(fs.existsSync(path.join(targetDir, 'readme.txt')), false, 'docs not extracted');
+      assert.strictEqual(fs.existsSync(path.join(targetDir, 'ffmpeg' + ext + '.old')), false, '.old cleaned up');
+      for (const st of ['downloading', 'verifying', 'extracting', 'testing', 'installing']) assert(stages.includes(st), 'stage ' + st);
+    });
+
+    await ta('updater rejects SHA-256 mismatch and leaves old binaries untouched', async () => {
+      const targetDir = path.join(OUT, 'upg-badsha');
+      fs.mkdirSync(targetDir, { recursive: true });
+      fs.writeFileSync(path.join(targetDir, 'ffmpeg' + ext), 'OLD-KEEP');
+      serveSha = '0'.repeat(64);
+      let err = null;
+      try { await U.upgradeFfmpeg({ targetDir, env: customEnv, runFn: okRun }); } catch (e) { err = e; }
+      serveSha = goodSha;
+      assert(err && /SHA-256 checksum mismatch/.test(err.message), String(err));
+      assert.strictEqual(fs.readFileSync(path.join(targetDir, 'ffmpeg' + ext), 'utf8'), 'OLD-KEEP');
+    });
+
+    await ta('updater rejects binary failing self-test and leaves old binaries untouched', async () => {
+      const targetDir = path.join(OUT, 'upg-badbin');
+      fs.mkdirSync(targetDir, { recursive: true });
+      fs.writeFileSync(path.join(targetDir, 'ffmpeg' + ext), 'OLD-KEEP-2');
+      let err = null;
+      try {
+        await U.upgradeFfmpeg({ targetDir, env: customEnv, runFn: async () => ({ ok: false, code: 1, stdout: '', stderr: 'corrupt exe' }) });
+      } catch (e) { err = e; }
+      assert(err && /failed self-test/.test(err.message), String(err));
+      assert.strictEqual(fs.readFileSync(path.join(targetDir, 'ffmpeg' + ext), 'utf8'), 'OLD-KEEP-2');
+    });
+
+    await ta('updater swapBinaries rolls back cleanly if second binary swap fails', async () => {
+      const targetDir = path.join(OUT, 'upg-rollback');
+      const stgDir = path.join(OUT, 'upg-rollback-stage');
+      fs.mkdirSync(targetDir, { recursive: true });
+      fs.mkdirSync(stgDir, { recursive: true });
+      fs.writeFileSync(path.join(targetDir, 'ffmpeg' + ext), 'ORIG-FF');
+      fs.writeFileSync(path.join(targetDir, 'ffprobe' + ext), 'ORIG-FP');
+      fs.writeFileSync(path.join(stgDir, 'ffmpeg' + ext), 'NEW-FF');
+      fs.writeFileSync(path.join(stgDir, 'ffprobe' + ext), 'NEW-FP');
+      let err = null;
+      try {
+        await U.swapBinaries(
+          { ffmpeg: path.join(stgDir, 'ffmpeg' + ext), ffprobe: path.join(stgDir, 'ffprobe' + ext) },
+          targetDir,
+          { moveFile: async (src, dst) => { if (src === path.join(stgDir, 'ffprobe' + ext)) throw new Error('simulated EBUSY'); fs.renameSync(src, dst); } }
+        );
+      } catch (e) { err = e; }
+      assert(err && /simulated EBUSY/.test(err.message));
+      assert.strictEqual(fs.readFileSync(path.join(targetDir, 'ffmpeg' + ext), 'utf8'), 'ORIG-FF', 'ffmpeg rolled back');
+      assert.strictEqual(fs.readFileSync(path.join(targetDir, 'ffprobe' + ext), 'utf8'), 'ORIG-FP', 'ffprobe rolled back');
+      assert.strictEqual(fs.existsSync(path.join(targetDir, 'ffmpeg' + ext + '.old')), false, 'no stray .old');
+    });
+
+    await ta('updater defers swap cleanly when conversion starts mid-download', async () => {
+      const targetDir = path.join(OUT, 'upg-defer');
+      fs.mkdirSync(targetDir, { recursive: true });
+      fs.writeFileSync(path.join(targetDir, 'ffmpeg' + ext), 'OLD-DEFER');
+      const r = await U.upgradeFfmpeg({ targetDir, env: customEnv, runFn: okRun, beforeInstall: () => false });
+      assert.strictEqual(r.ok, false);
+      assert.strictEqual(r.deferred, true);
+      assert.strictEqual(fs.readFileSync(path.join(targetDir, 'ffmpeg' + ext), 'utf8'), 'OLD-DEFER');
+    });
+  } finally {
+    srv.close();
+  }
+
+  try { fs.rmSync(OUT, { recursive: true, force: true }); } catch {}
+  console.log(`\n${pass} passed, ${fail} failed`);
+  process.exit(fail ? 1 : 0);
+})();
