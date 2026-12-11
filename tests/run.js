@@ -311,7 +311,7 @@ const ta = async (name, fn) => { try { await fn(); pass++; console.log('  ok  ' 
   const crypto = require('crypto');
   console.log('ffmpeg updater');
   t('updater helpers: parseVersion, newer, parseSha256, DEFAULTS.ffAutoUpdate', () => {
-    assert.strictEqual(B.DEFAULTS.ffAutoUpdate, true);
+    assert.strictEqual(B.DEFAULTS.ffAutoUpdate, false, 'auto-update is opt-in (off by default)');
     assert.strictEqual(U.parseVersion('ffmpeg version 9.0.2-essentials_build-www.gyan.dev'), '9.0.2');
     assert.strictEqual(U.parseVersion('ffmpeg version n9.1 Copyright (c)'), '9.1');
     assert.strictEqual(U.parseVersion('ffmpeg version git-2026-01-01'), null);
@@ -350,10 +350,10 @@ const ta = async (name, fn) => { try { await fn(); pass++; console.log('  ok  ' 
   }
   const zipBuf = fs.readFileSync(zipFile);
   const goodSha = crypto.createHash('sha256').update(zipBuf).digest('hex');
-  let serveSha = goodSha;
+  let serveSha = goodSha, serveShaStatus = 200;
   const srv = http.createServer((req, res) => {
     if (req.url === '/ver') { res.writeHead(200); res.end('9.1\n'); }
-    else if (req.url === '/sha') { res.writeHead(200); res.end(serveSha + '  ffmpeg-9.1.zip\n'); }
+    else if (req.url === '/sha') { res.writeHead(serveShaStatus); res.end(serveShaStatus === 200 ? serveSha + '  ffmpeg-9.1.zip\n' : 'error'); }
     else if (req.url === '/zip') { res.writeHead(200, { 'Content-Length': String(zipBuf.length) }); res.end(zipBuf); }
     else { res.writeHead(404); res.end('not found'); }
   });
@@ -402,6 +402,31 @@ const ta = async (name, fn) => { try { await fn(); pass++; console.log('  ok  ' 
       serveSha = goodSha;
       assert(err && /SHA-256 checksum mismatch/.test(err.message), String(err));
       assert.strictEqual(fs.readFileSync(path.join(targetDir, 'ffmpeg' + ext), 'utf8'), 'OLD-KEEP');
+    });
+
+    await ta('updater refuses install when SHA-256 checksum is missing, HTTP 404/500, or invalid', async () => {
+      const targetDir = path.join(OUT, 'upg-nosha');
+      fs.mkdirSync(targetDir, { recursive: true });
+      fs.writeFileSync(path.join(targetDir, 'ffmpeg' + ext), 'OLD-VERIFY');
+      // 1) HTTP 404 on .sha256 endpoint
+      serveShaStatus = 404;
+      let err1 = null;
+      try { await U.upgradeFfmpeg({ targetDir, env: customEnv, runFn: okRun }); } catch (e) { err1 = e; }
+      serveShaStatus = 200;
+      assert(err1 && /Could not verify download checksum \(HTTP 404\)/.test(err1.message), String(err1));
+      assert.strictEqual(fs.readFileSync(path.join(targetDir, 'ffmpeg' + ext), 'utf8'), 'OLD-VERIFY');
+      // 2) Invalid/corrupt .sha256 text
+      serveSha = 'not-a-valid-hash';
+      let err2 = null;
+      try { await U.upgradeFfmpeg({ targetDir, env: customEnv, runFn: okRun }); } catch (e) { err2 = e; }
+      serveSha = goodSha;
+      assert(err2 && /missing or invalid SHA-256/.test(err2.message), String(err2));
+      assert.strictEqual(fs.readFileSync(path.join(targetDir, 'ffmpeg' + ext), 'utf8'), 'OLD-VERIFY');
+      // 3) Release with neither sha256 nor shaUrl
+      let err3 = null;
+      try { await U.upgradeFfmpeg({ targetDir, release: { latest: '9.1', zipUrl: baseUrl + '/zip', shaUrl: '', sha256: null, source: 'github' }, runFn: okRun }); } catch (e) { err3 = e; }
+      assert(err3 && /missing or invalid SHA-256/.test(err3.message), String(err3));
+      assert.strictEqual(fs.readFileSync(path.join(targetDir, 'ffmpeg' + ext), 'utf8'), 'OLD-VERIFY');
     });
 
     await ta('updater rejects binary failing self-test and leaves old binaries untouched', async () => {

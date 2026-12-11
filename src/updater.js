@@ -124,11 +124,13 @@ async function fetchLatestRelease({ fetchFn = global.fetch, env = process.env, s
     if (!/^\d+(\.\d+)+$/.test(latest)) throw gyanErr;
     const asset = (j.assets || []).find((a) => /^ffmpeg-.*essentials.*\.zip$/i.test(a.name || ''));
     if (!asset || !asset.browser_download_url) throw gyanErr;
+    const sha256 = parseSha256(asset.digest);
+    const shaAsset = !sha256 ? (j.assets || []).find((a) => (a.name || '').toLowerCase() === (asset.name || '').toLowerCase() + '.sha256') : null;
     return {
       latest,
       zipUrl: asset.browser_download_url,
-      shaUrl: '',
-      sha256: parseSha256(asset.digest),
+      shaUrl: shaAsset && shaAsset.browser_download_url ? shaAsset.browser_download_url : '',
+      sha256,
       source: 'github',
     };
   }
@@ -205,7 +207,7 @@ async function downloadFile(url, dstPath, { fetchFn = global.fetch, onProgress, 
   }
 }
 
-async function extractBinaries(zipPath, stageDir, { platform = process.platform, runFn = runExec } = {}) {
+async function extractBinaries(zipPath, stageDir, { platform = process.platform, extractRunFn = runExec } = {}) {
   fs.mkdirSync(stageDir, { recursive: true });
   const isWin = platform === 'win32';
   const wantNames = isWin ? ['ffmpeg.exe', 'ffprobe.exe'] : ['ffmpeg', 'ffprobe'];
@@ -215,6 +217,7 @@ async function extractBinaries(zipPath, stageDir, { platform = process.platform,
       '$z = [System.IO.Compression.ZipFile]::OpenRead($env:FF_ZIP);',
       'try {',
       '  foreach ($e in $z.Entries) {',
+      '    if (-not $e.Name) { continue }',
       '    $nm = [System.IO.Path]::GetFileName($e.FullName);',
       '    if ($nm -ieq "ffmpeg.exe" -or $nm -ieq "ffprobe.exe") {',
       '      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $env:FF_STAGE $nm.ToLower()), $true);',
@@ -230,8 +233,8 @@ async function extractBinaries(zipPath, stageDir, { platform = process.platform,
     });
     if (!r.ok) throw new Error('Could not extract zip: ' + (r.stderr.trim() || (r.err && r.err.message) || 'unknown error').slice(0, 240));
   } else {
-    const py = 'import os,sys,zipfile\nwith zipfile.ZipFile(sys.argv[1]) as z:\n for m in z.infolist():\n  nm=os.path.basename(m.filename).lower()\n  if nm in ("ffmpeg","ffprobe"):\n   dst=os.path.join(sys.argv[2],nm)\n   with z.open(m) as s, open(dst,"wb") as d: d.write(s.read())\n   os.chmod(dst,0o755)\n';
-    const r = await runFn('python3', ['-c', py, zipPath, stageDir], 120000);
+    const py = 'import os,sys,zipfile\nwith zipfile.ZipFile(sys.argv[1]) as z:\n for m in z.infolist():\n  if m.is_dir(): continue\n  nm=os.path.basename(m.filename).lower()\n  if nm in ("ffmpeg","ffprobe"):\n   dst=os.path.join(sys.argv[2],nm)\n   with z.open(m) as s, open(dst,"wb") as d: d.write(s.read())\n   os.chmod(dst,0o755)\n';
+    const r = await extractRunFn('python3', ['-c', py, zipPath, stageDir], 120000);
     if (!r.ok) throw new Error('Could not extract zip: ' + (r.stderr.trim() || (r.err && r.err.message) || 'unknown error').slice(0, 240));
   }
   const paths = {};
@@ -336,7 +339,8 @@ async function upgradeFfmpeg({
         if (!asset || !asset.browser_download_url) throw dlErr;
         rel.zipUrl = asset.browser_download_url;
         rel.sha256 = parseSha256(asset.digest) || rel.sha256;
-        rel.shaUrl = '';
+        const shaAsset = !rel.sha256 ? (j.assets || []).find((a) => (a.name || '').toLowerCase() === (asset.name || '').toLowerCase() + '.sha256') : null;
+        rel.shaUrl = !rel.sha256 && shaAsset && shaAsset.browser_download_url ? shaAsset.browser_download_url : '';
         rel.source = 'github';
         dl = await downloadFile(rel.zipUrl, zipPath, {
           fetchFn,
@@ -357,21 +361,28 @@ async function upgradeFfmpeg({
     }
 
     onProgress({ stage: 'verifying', version, pct: 100 });
-    let expectedSha = rel.sha256 || null;
+    let expectedSha = rel.sha256 ? parseSha256(rel.sha256) : null;
     if (!expectedSha && rel.shaUrl) {
+      let sRes;
       try {
-        const sRes = await fetchWithTimeout(fetchFn, rel.shaUrl, { signal }, 12000);
-        if (sRes.ok) expectedSha = parseSha256(await sRes.text());
+        sRes = await fetchWithTimeout(fetchFn, rel.shaUrl, { signal }, 12000);
       } catch (e) {
-        if (rel.source === 'custom') throw new Error('Could not fetch SHA-256 checksum: ' + e.message);
+        throw new Error('Could not verify download checksum (' + e.message + '); upgrade cancelled.');
       }
+      if (!sRes.ok) {
+        throw new Error(`Could not verify download checksum (HTTP ${sRes.status}); upgrade cancelled.`);
+      }
+      expectedSha = parseSha256(await sRes.text());
     }
-    if (expectedSha && dl.sha256 !== expectedSha) {
+    if (!expectedSha) {
+      throw new Error('Could not verify download checksum (missing or invalid SHA-256); upgrade cancelled.');
+    }
+    if (dl.sha256 !== expectedSha) {
       throw new Error(`SHA-256 checksum mismatch (expected ${expectedSha.slice(0, 12)}…, got ${dl.sha256.slice(0, 12)}…)`);
     }
 
     onProgress({ stage: 'extracting', version });
-    const staged = await extractBinaries(zipPath, stageDir, { platform, runFn });
+    const staged = await extractBinaries(zipPath, stageDir, { platform });
 
     onProgress({ stage: 'testing', version });
     const verified = await verifyBinaries(staged, { runFn });

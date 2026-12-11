@@ -304,7 +304,7 @@ function updateFooter() {
     const inB = done.reduce((a, i) => a + i.probe.size, 0), outB = done.reduce((a, i) => a + i.outSize, 0);
     const allDone = ok.filter((i) => i.state === 'done').length;
     $('#summary').textContent = upgBusy ? upgradeProgressText(S.ffUpgrade)
-      : ffMissing ? (S.ffUpgrade && S.ffUpgrade.stage === 'error' ? `ffmpeg download failed (${S.ffUpgrade.error}) — click "Download ffmpeg" above to retry` : 'ffmpeg not installed — click "Download ffmpeg" above to install it')
+      : ffMissing ? (S.ffUpgrade && S.ffUpgrade.stage === 'error' ? `ffmpeg download failed (${S.ffUpgrade.error}) — click "Download ffmpeg" to retry` : 'ffmpeg is missing — click "Download ffmpeg" to install it')
       : !S.items.length ? (S.ffmpeg || 'Getting ffmpeg ready…')
       : allDone && !p.length && inB ? `${allDone} done  ·  ${fmtSize(inB)} → ${fmtSize(outB)} (${Math.round((outB / inB - 1) * 100)}%)`
       : `${ok.length} file${ok.length === 1 ? '' : 's'}  ·  ${fmtSize(ok.reduce((a, i) => a + i.probe.size, 0))}` + (allDone ? `  ·  ${allDone} done` : '');

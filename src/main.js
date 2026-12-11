@@ -8,7 +8,7 @@ const B = require('./builder');
 const { parseProbe } = require('./probe');
 const U = require('./updater');
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const MEDIA_EXT = new Set(('mp4 m4v mov mkv webm avi wmv flv ts m2ts mts mpg mpeg vob 3gp ogv mxf f4v divx asf dv ' +
   'mp3 m4a aac flac wav ogg opus wma ac3 eac3 dts mka aiff aif').split(' '));
 const isWin = process.platform === 'win32';
@@ -505,7 +505,7 @@ async function checkFfmpegUpdate(autoTrigger) {
     const rel = await U.fetchLatestRelease({ fetchFn: ffFetch, env: process.env });
     const out = { current: cur, latest: rel.latest, newer: U.newer(rel.latest, cur), source: rel.source };
     log('ffmpeg update check: ' + JSON.stringify(out)); send('ff-update', out);
-    if (out.newer && autoTrigger && isWin && settings && settings.current.ffAutoUpdate !== false && !process.env.FRAMEFORGE_SELFTEST && !failedAutoVersions.has(rel.latest)) {
+    if (out.newer && autoTrigger && isWin && settings && settings.current.ffAutoUpdate === true && !process.env.FRAMEFORGE_SELFTEST && !failedAutoVersions.has(rel.latest)) {
       if (busy || running.size) {
         deferredUpgrade = rel;
         log('ffmpeg auto-upgrade deferred until queue finishes: ' + rel.latest);
@@ -802,7 +802,7 @@ function wireIpc() {
         ffMissing = !bothOk;
         send('ff-version', { line: ffVersionLine.replace(/ Copyright.*/, ''), ok: bothOk, missing: ffMissing, path: FFMPEG });
         if (ffMissing) {
-          if ((isWin || process.env.FRAMEFORGE_FF_URL) && !process.env.FRAMEFORGE_SELFTEST && !failedAutoVersions.has('__missing__')) {
+          if (settings && settings.current.ffAutoUpdate === true && (isWin || process.env.FRAMEFORGE_FF_URL) && !process.env.FRAMEFORGE_SELFTEST && !failedAutoVersions.has('__missing__')) {
             log('ffmpeg/ffprobe missing at startup; starting automatic in-app download');
             runFfmpegUpgrade(null, true, { install: true });
           }
