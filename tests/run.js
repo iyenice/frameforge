@@ -1,0 +1,301 @@
+'use strict';
+// Builder tests: unit checks + real conversions with the local ffmpeg (CPU paths),
+// and a check that every option the app emits exists in the bundled Windows ffmpeg.
+const assert = require('assert');
+const fs = require('fs'), path = require('path'), os = require('os');
+const { execFileSync, spawnSync } = require('child_process');
+const B = require('../src/builder');
+const { parseProbe } = require('../src/probe');
+const SAMPLES = process.env.SAMPLES || require('path').join(__dirname, 'samples');
+const OUT = fs.mkdtempSync(path.join(os.tmpdir(), 'fftest-'));
+let pass = 0, fail = 0;
+const t = (name, fn) => { try { fn(); pass++; console.log('  ok  ' + name); } catch (e) { fail++; console.log('FAIL  ' + name + '\n      ' + String(e.message).split('\n').slice(0, 6).join('\n      ')); } };
+const probe = (f) => parseProbe(JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', f])));
+const item = (name, trim) => { const f = path.join(SAMPLES, name); return { path: f, probe: probe(f), trim: trim || { start: '', end: '' } }; };
+const ALL = { ready: true, nvenc: { h264: 1, hevc: 1, av1: 1 }, qsv: { h264: 1, hevc: 1, av1: 1 }, amf: {} };
+const NONE = { ready: true, nvenc: {}, qsv: {}, amf: {} };
+let n = 0;
+function convert(it, s, caps) {
+  const plan = B.buildPlan(it, s, caps || NONE);
+  assert(!plan.error, plan.error);
+  const a = plan.attempts[plan.attempts.length - 1];
+  const out = path.join(OUT, `o${n++}.${plan.ext}`);
+  const r = spawnSync('ffmpeg', [...a.args, out], { encoding: 'utf8' });
+  assert.strictEqual(r.status, 0, 'ffmpeg failed: ' + r.stderr.slice(-500) + '\n' + a.args.join(' '));
+  return { plan, out, p: probe(out) };
+}
+const has = (args, ...seq) => { const s = ' ' + args.join(' ') + ' '; return s.includes(' ' + seq.join(' ') + ' '); };
+
+console.log('probe');
+const h264 = item('h264_1080.mp4'), hevc = item('hevc10.mkv'), inter = item('inter.ts'), rot = item('rot.mov'), song = item('song.flac'), vp9 = item('vp9 clip (60fps).webm');
+t('h264 sample', () => { assert.strictEqual(h264.probe.video.codec, 'h264'); assert.strictEqual(h264.probe.video.bitDepth, 8); assert(Math.abs(h264.probe.duration - 4) < 0.2); });
+t('hevc 10-bit HDR, 2 audio, 1 sub', () => { const p = hevc.probe; assert.strictEqual(p.video.bitDepth, 10); assert(p.video.hdr); assert.strictEqual(p.audio.length, 2); assert.strictEqual(p.subs.length, 1); });
+t('interlaced flagged', () => assert(inter.probe.video.interlaced));
+t('rotation swaps display size', () => { const v = rot.probe.video; assert([90, 270].includes(v.rotation)); assert.strictEqual(v.dispW, 1080); assert.strictEqual(v.dispH, 1920); });
+t('audio-only file', () => { assert.strictEqual(song.probe.video, null); assert.strictEqual(song.probe.audio.length, 1); });
+
+console.log('plan');
+t('auto order: NVIDIA GPU, NVIDIA mixed, Intel GPU, Intel mixed, CPU', () => {
+  const pl = B.buildPlan(h264, { vcodec: 'hevc' }, ALL);
+  assert.deepStrictEqual(pl.attempts.map((a) => a.hw), ['nvenc', 'nvenc', 'qsv', 'qsv', 'cpu']);
+  assert(has(pl.attempts[0].args, '-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda'));
+  assert(!pl.attempts[0].args.includes('-vf'), 'no filters needed on the full GPU path');
+  assert(has(pl.attempts[2].args, '-hwaccel', 'qsv', '-hwaccel_output_format', 'qsv', '-c:v', 'h264_qsv'));
+  assert(has(pl.attempts[0].args, '-tag:v', 'hvc1'));
+});
+t('GPU scaling uses scale_cuda / vpp_qsv', () => {
+  const pl = B.buildPlan(h264, { vcodec: 'h264', resolution: '720' }, ALL);
+  assert(has(pl.attempts[0].args, '-vf', 'scale_cuda=1280:720:interp_algo=lanczos'));
+  assert(has(pl.attempts[2].args, '-vf', 'vpp_qsv=w=1280:h=720'));
+  assert(has(pl.attempts[1].args, '-vf', 'scale=1280:720:flags=lanczos,format=nv12'));
+});
+t('rotated phone video skips the full GPU path, scales on display size', () => {
+  const pl = B.buildPlan(rot, { vcodec: 'hevc', resolution: '720' }, ALL);
+  assert.deepStrictEqual(pl.attempts.map((a) => a.label), ['NVIDIA · encode on GPU', 'Intel · encode on GPU', 'CPU']);
+  assert.deepStrictEqual(pl.dims, { w: 720, h: 1280 });
+});
+t('10-bit to H.264 is 8-bit and skips full GPU; to HEVC keeps p010', () => {
+  const a = B.buildPlan(hevc, { vcodec: 'h264' }, ALL);
+  assert(!a.attempts.some((x) => x.args.includes('-hwaccel_output_format')));
+  assert(a.attempts[0].args.join(' ').includes('format=nv12'));
+  const b = B.buildPlan(hevc, { vcodec: 'hevc', resolution: '480' }, ALL);
+  assert(b.attempts[0].args.includes('-hwaccel_output_format'));
+  assert(b.attempts[1].args.join(' ').includes('format=p010le'));
+  assert(b.attempts[b.attempts.length - 1].args.join(' ').includes('format=yuv420p10le'));
+});
+t('never upscales', () => assert.strictEqual(B.buildPlan(h264, { resolution: '2160' }, NONE).dims, null));
+t('odd sizes are made even', () => assert.deepStrictEqual(B.targetDims({ dispW: 853, dispH: 479 }, 'source'), { w: 852, h: 478 }));
+t('explicit NVIDIA without NVIDIA falls back to CPU with a note', () => {
+  const pl = B.buildPlan(h264, { hw: 'nvenc' }, NONE); assert.strictEqual(pl.attempts.length, 1); assert(pl.notes.some((x) => /NVIDIA cannot encode/.test(x)));
+});
+t('CPU only never touches the GPU', () => assert.deepStrictEqual(B.buildPlan(h264, { hw: 'cpu' }, ALL).attempts.map((a) => a.hw), ['cpu']));
+t('fps only ever lowered', () => {
+  assert(!B.buildPlan(h264, { fps: '60' }, NONE).attempts[0].args.includes('-r'));
+  assert(has(B.buildPlan(vp9, { fps: '30' }, NONE).attempts[0].args, '-r', '30'));
+});
+t('target size computes a video bitrate', () => {
+  const pl = B.buildPlan(h264, { rateMode: 'size', targetMB: 2, audioMode: 'aac', audioBitrate: 128 }, ALL);
+  const want = Math.round(2 * 8192 / pl.duration * 0.97 - 64); assert.strictEqual(pl.kbps, want); // mono source: 128k setting -> 64k
+  assert(has(pl.attempts[0].args, '-b:v', want + 'k'));
+});
+t('trim: -ss before input, -t after', () => {
+  const pl = B.buildPlan(item('h264_1080.mp4', { start: '1', end: '0:03' }), {}, NONE); const a = pl.attempts[0].args;
+  assert(a.indexOf('-ss') < a.indexOf('-i') && a.indexOf('-t') > a.indexOf('-i')); assert.strictEqual(pl.duration, 2);
+});
+t('time parsing', () => { assert.strictEqual(B.parseTime('1:02:03.5'), 3723.5); assert.strictEqual(B.parseTime('90'), 90); assert.strictEqual(B.parseTime('abc'), null); assert.strictEqual(B.parseTime(''), null); });
+t('extra args with quotes', () => assert.deepStrictEqual(B.splitArgs('-metadata title="My Trip" -x 1'), ['-metadata', 'title=My Trip', '-x', '1']));
+t('video preset on audio-only file gives a clear error', () => assert(/no video/.test(B.buildPlan(song, {}, NONE).error)));
+t('command line quoting', () => assert.strictEqual(B.commandLine('ffmpeg', ['-i', 'C:\\My Videos\\a.mp4']), 'ffmpeg -i "C:\\My Videos\\a.mp4"'));
+
+t('two files at once: all workers stay on the primary GPU (do not combine GPUs)', () => {
+  assert.strictEqual(B.buildPlan(h264, { vcodec: 'hevc' }, ALL, 0).attempts[0].hw, 'nvenc');
+  assert.strictEqual(B.buildPlan(h264, { vcodec: 'hevc' }, ALL, 1).attempts[0].hw, 'nvenc');
+  assert.strictEqual(B.buildPlan(h264, { vcodec: 'hevc' }, ALL, 2).attempts[0].hw, 'nvenc');
+  assert.strictEqual(B.buildPlan(h264, { vcodec: 'hevc', hw: 'qsv' }, ALL, 1).attempts[0].hw, 'qsv');
+});
+t('NVENC CQ mode sets -maxrate 200M to avoid FFmpeg default bitrate ceiling', () => {
+  const pl = B.buildPlan(h264, { vcodec: 'hevc', rateMode: 'quality', quality: 'high' }, ALL);
+  assert(has(pl.attempts[0].args, '-cq', '25', '-b:v', '0', '-maxrate', '200M'));
+  const br = B.buildPlan(h264, { vcodec: 'hevc', rateMode: 'bitrate', bitrateK: 6000 }, ALL);
+  assert(has(br.attempts[0].args, '-b:v', '6000k', '-maxrate', '9000k'));
+});
+t('canSmartSkip: skips only true shrink-in-place Smart quality video jobs', () => {
+  const check = (it, s) => B.canSmartSkip(s, it, B.buildPlan(it, s, NONE));
+  assert.strictEqual(check(h264, { vcodec: 'hevc', rateMode: 'quality', quality: 'high', smart: true }), true, 'H.264 -> HEVC skippable');
+  assert.strictEqual(check(hevc, { vcodec: 'hevc', rateMode: 'quality', quality: 'high', smart: true }), true, 'HEVC -> HEVC skippable');
+  assert.strictEqual(check(hevc, { vcodec: 'h264', rateMode: 'quality', quality: 'high', smart: true }), false, 'HEVC -> H.264 Plays everywhere NOT skipped');
+  assert.strictEqual(check(h264, { vcodec: 'hevc', rateMode: 'size', targetMB: 5, smart: true }), false, 'rateMode size NOT skipped');
+  assert.strictEqual(check(h264, { vcodec: 'hevc', rateMode: 'bitrate', bitrateK: 2000, smart: true }), false, 'rateMode bitrate NOT skipped');
+  assert.strictEqual(check(h264, { vcodec: 'hevc', rateMode: 'vmaf', targetVmaf: 93, smart: true }), false, 'rateMode vmaf NOT skipped');
+  assert.strictEqual(check(h264, { vcodec: 'hevc', rateMode: 'quality', quality: 'custom', customQ: 24, smart: true }), false, 'customQ NOT skipped');
+  assert.strictEqual(check(h264, { vcodec: 'hevc', rateMode: 'quality', quality: 'high', smart: false }), false, 'smart=false NOT skipped');
+  assert.strictEqual(check(h264, { vcodec: 'hevc', resolution: '720', smart: true }), false, 'resize NOT skipped');
+  assert.strictEqual(check(item('h264_1080.mp4', { start: '1', end: '3' }), { vcodec: 'hevc', smart: true }), false, 'trim NOT skipped');
+  assert.strictEqual(check(vp9, { vcodec: 'hevc', fps: '30', smart: true }), false, 'fps change NOT skipped');
+  assert.strictEqual(check(inter, { vcodec: 'hevc', smart: true }), false, 'deinterlace NOT skipped');
+  assert.strictEqual(check(hevc, { vcodec: 'hevc', tenBit: '8bit', smart: true }), false, '10-bit -> 8-bit NOT skipped');
+});
+t('initialSearchQ interpolates targetVmaf and maps quality tiers', () => {
+  assert.strictEqual(B.initialSearchQ('nvenc', 'hevc', { rateMode: 'quality', quality: 'high' }), 25);
+  assert.strictEqual(B.initialSearchQ('nvenc', 'hevc', { rateMode: 'vmaf', targetVmaf: 96 }), 21);
+  assert.strictEqual(B.initialSearchQ('nvenc', 'hevc', { rateMode: 'vmaf', targetVmaf: 95 }), 23);
+  assert.strictEqual(B.initialSearchQ('nvenc', 'hevc', { rateMode: 'vmaf', targetVmaf: 94 }), 25);
+  assert.strictEqual(B.initialSearchQ('nvenc', 'hevc', { rateMode: 'vmaf', targetVmaf: 87 }), 33);
+  assert.strictEqual(B.initialSearchQ('nvenc', 'hevc', { rateMode: 'vmaf', targetVmaf: 99 }), 21);
+  assert.strictEqual(B.initialSearchQ('nvenc', 'hevc', { rateMode: 'vmaf', targetVmaf: 80 }), 33);
+});
+t('alignAllArgs and parseAlignAll handle 5 offsets and +0.3 dB tie-break', () => {
+  const pl = B.buildPlan(h264, { vcodec: 'hevc' }, NONE);
+  const args = B.alignAllArgs('o.mp4', 's.mp4', pl);
+  const lavfi = args[args.indexOf('-lavfi') + 1];
+  for (let i = 0; i < B.ALIGN_OFFSETS.length; i++) {
+    assert(lavfi.includes(`psnr@o${i}[o${i}]`), 'has psnr@o' + i);
+    assert(has(args, '-map', `[o${i}]`), 'maps [o' + i + ']');
+  }
+  const tie = '[psnr@o0 @ 0x1] PSNR y:35.0 average:35.00 min:30 max:40\n[psnr@o1 @ 0x2] PSNR y:35.2 average:35.20 min:30 max:40\n';
+  assert.deepStrictEqual(B.parseAlignAll(tie), { d: 0, r: 0 });
+  const shifted = '[psnr@o0 @ 0x1] PSNR y:28.0 average:28.00\n[psnr@o2 @ 0x3] PSNR y:42.5 average:42.50\n';
+  assert.deepStrictEqual(B.parseAlignAll(shifted), B.ALIGN_OFFSETS[2]);
+  const inf = '[psnr@o0 @ 0x1] PSNR y:35.0 average:35.00\n[psnr@o1 @ 0x2] PSNR y:inf average:inf\n';
+  assert.deepStrictEqual(B.parseAlignAll(inf), B.ALIGN_OFFSETS[1]);
+  assert.strictEqual(B.parseAlignAll('no psnr here'), null);
+});
+t('Opus >2ch audio-only emits -mapping_family 1', () => {
+  const pl = B.buildPlan(hevc, { mode: 'audio', audioFormat: 'opus' }, NONE);
+  assert(has(pl.attempts[0].args, '-c:a', 'libopus', '-b:a', '576k', '-mapping_family', '1'));
+  const st = B.buildPlan(song, { mode: 'audio', audioFormat: 'opus' }, NONE);
+  assert(!st.attempts[0].args.includes('-mapping_family'));
+});
+t('Windows vpp_qsv adds dxva2 init only when scaling/deinterlacing', () => {
+  const plScaled = B.buildPlan(h264, { vcodec: 'hevc', resolution: '720', hw: 'qsv' }, ALL);
+  const plPlain = B.buildPlan(h264, { vcodec: 'hevc', hw: 'qsv' }, ALL);
+  if (process.platform === 'win32') {
+    assert(has(plScaled.attempts[0].args, '-init_hw_device', 'qsv=hw:hw,child_device_type=dxva2'));
+  }
+  assert(!plPlain.attempts[0].args.includes('-init_hw_device'));
+});
+t('commandLine quotes semicolons and _sample omits faststart/metadata', () => {
+  assert.strictEqual(B.commandLine('ffmpeg', ['-lavfi', 'a;b']), 'ffmpeg -lavfi "a;b"');
+  const sp = B.buildPlan(h264, { vcodec: 'hevc', _sample: true }, NONE);
+  assert(!sp.attempts[0].args.includes('-movflags') && !sp.attempts[0].args.includes('-map_metadata'));
+});
+t('replaced ffmpeg: uses libsvtav1 when the build has it, libaom when not', () => {
+  assert(has(B.buildPlan(h264, { vcodec: 'av1' }, Object.assign({}, NONE, { enc: ['libsvtav1', 'libaom-av1'] })).attempts[0].args, '-c:v', 'libsvtav1'));
+  assert(has(B.buildPlan(h264, { vcodec: 'av1' }, Object.assign({}, NONE, { enc: ['libaom-av1'] })).attempts[0].args, '-c:v', 'libaom-av1'));
+});
+t('replaced ffmpeg without scale_cuda: GPU scaling path is skipped, not broken', () => {
+  const pl = B.buildPlan(h264, { vcodec: 'hevc', resolution: '720' }, Object.assign({}, ALL, { filters: ['scale', 'bwdif', 'vpp_qsv'], enc: ['libx265'] }));
+  assert.deepStrictEqual(pl.attempts.map((a) => a.label), ['NVIDIA · encode on GPU', 'Intel · decode + encode on GPU', 'Intel · encode on GPU', 'CPU']);
+});
+t('replaced ffmpeg without libx265 and no GPU: clear error', () => assert(/cannot encode HEVC/.test(B.buildPlan(h264, { vcodec: 'hevc' }, Object.assign({}, NONE, { enc: ['libx264'] })).error)));
+console.log('options exist in the bundled Windows ffmpeg');
+const STR = process.env.FF_STRINGS || '/tmp/ffstr.txt';
+if (fs.existsSync(STR)) {
+  const words = new Set(fs.readFileSync(STR, 'utf8').split('\n'));
+  const names = new Set(), vals = new Set();
+  for (const it of [h264, hevc, inter, rot, vp9]) for (const vc of ['h264', 'hevc', 'av1']) for (const rm of ['quality', 'bitrate']) for (const c of ['mp4', 'mkv', 'webm'])
+    for (const a of B.buildPlan(it, { vcodec: vc, rateMode: rm, container: c, resolution: '480', hw: 'auto' }, { ready: true, nvenc: { h264: 1, hevc: 1, av1: 1 }, qsv: { h264: 1, hevc: 1, av1: 1 }, amf: { h264: 1, hevc: 1, av1: 1 } }).attempts) {
+      a.args.forEach((x, i) => {
+        if (/^-[a-z]/i.test(x) && !/^-\d/.test(x)) names.add(x.slice(1).split(':')[0]);
+        if (['-c:v', '-hwaccel', '-hwaccel_output_format'].includes(a.args[i - 1]) || /^-c:a:\d$/.test(a.args[i - 1] || '')) vals.add(x);
+        if (a.args[i - 1] === '-vf') x.split(',').forEach((f) => { vals.add(f.split('=')[0]); (f.match(/[a-z_]+(?==)/g) || []).slice(1).forEach((o) => vals.add(o)); });
+      });
+    }
+  const skip = new Set(['nostdin', 'nostats', 'y', 'i', 'v', 'c', 't', 'r', 'ss', 'rc', 'cq', 'b', 'w', 'h', 'crf', 'map', 'tune', 'copy']);
+  const missing = [...names, ...vals].filter((x) => x.length >= 4 && !skip.has(x) && !words.has(x));
+  t(`${names.size} option names and ${vals.size} encoder/filter names found in ffmpeg.exe`, () => assert.deepStrictEqual(missing, []));
+} else console.log('  (skipped: no strings dump)');
+
+console.log('real conversions (CPU path, local ffmpeg)');
+t('H.264 MP4, keep audio', () => { const r = convert(h264, { vcodec: 'h264' }); assert.strictEqual(r.p.video.codec, 'h264'); assert.strictEqual(r.p.audio[0].codec, 'aac'); assert(Math.abs(r.p.duration - 4) < 0.2); });
+t('HEVC MP4 720p from 1080p', () => { const r = convert(h264, { vcodec: 'hevc', resolution: '720' }); assert.strictEqual(r.p.video.codec, 'hevc'); assert.strictEqual(r.p.video.height, 720); assert.strictEqual(r.p.video.width, 1280); });
+t('10-bit HDR MKV -> HEVC MP4: stays 10-bit, DTS converted, AC3 kept, sub as mov_text', () => {
+  const r = convert(hevc, { vcodec: 'hevc', container: 'mp4' });
+  assert.strictEqual(r.p.video.bitDepth, 10); assert(r.p.video.hdr, 'HDR transfer kept');
+  assert.deepStrictEqual(r.p.audio.map((a) => a.codec), ['aac', 'ac3']); assert.strictEqual(r.p.audio[0].channels, 6);
+  assert.deepStrictEqual(r.p.subs.map((s) => s.codec), ['mov_text']);
+});
+t('10-bit -> H.264 is 8-bit', () => { const r = convert(hevc, { vcodec: 'h264', audioTracks: 'first', subsMode: 'none' }); assert.strictEqual(r.p.video.bitDepth, 8); assert.strictEqual(r.p.audio.length, 1); assert.strictEqual(r.p.subs.length, 0); });
+t('MKV -> MKV keeps DTS, AC3 and SRT untouched', () => { const r = convert(hevc, { vcodec: 'hevc', container: 'mkv' }); assert.deepStrictEqual(r.p.audio.map((a) => a.codec), ['dts', 'ac3']); assert.deepStrictEqual(r.p.subs.map((s) => s.codec), ['subrip']); });
+t('interlaced MPEG-2 TS -> progressive H.264, same frame rate', () => { const r = convert(inter, { vcodec: 'h264' }); assert(!r.p.video.interlaced); assert(Math.abs(r.p.video.fps - inter.probe.video.fps) < 0.1, r.p.video.fps + ' vs ' + inter.probe.video.fps); assert.strictEqual(r.p.audio[0].codec, 'aac'); });
+t('rotated video comes out upright at 720x1280', () => { const r = convert(rot, { vcodec: 'h264', resolution: '720' }); assert.strictEqual(r.p.video.dispW, 720); assert.strictEqual(r.p.video.dispH, 1280); assert.strictEqual(r.p.video.rotation, 0); });
+t('60 fps VP9 WebM -> 30 fps MP4, Opus kept', () => { const r = convert(vp9, { vcodec: 'h264', fps: '30' }); assert(Math.abs(r.p.video.fps - 30) < 0.1); assert.strictEqual(r.p.audio[0].codec, 'opus'); });
+const localEncs = String(spawnSync('ffmpeg', ['-hide_banner', '-encoders'], { encoding: 'utf8' }).stdout || '');
+if (localEncs.includes('libsvtav1')) {
+  t('AV1 with libsvtav1 (as a replaced build would have)', () => { const r = convert(vp9, { vcodec: 'av1', container: 'mkv' }, Object.assign({}, NONE, { enc: ['libsvtav1'] })); assert.strictEqual(r.p.video.codec, 'av1'); });
+} else {
+  console.log('  (skipped: local ffmpeg build does not include libsvtav1)');
+}
+t('WebM output: AV1 + Opus', () => { const r = convert(vp9, { container: 'webm', vcodec: 'h264', speed: 'fast' }); assert.strictEqual(r.p.video.codec, 'av1'); assert.strictEqual(r.p.audio[0].codec, 'opus'); });
+t('target size 1 MB lands near 1 MB', () => { const r = convert(h264, { vcodec: 'h264', rateMode: 'size', targetMB: 1, audioMode: 'aac', audioBitrate: 96 }); const mb = r.p.size / 1048576; assert(mb > 0.6 && mb < 1.25, mb + ' MB'); });
+t('trim 1s..3s gives 2 s', () => { const r = convert(item('h264_1080.mp4', { start: '1', end: '3' }), { vcodec: 'h264' }); assert(Math.abs(r.p.duration - 2) < 0.15, String(r.p.duration)); });
+t('remux MKV -> MP4: video copied, DTS converted', () => { const r = convert(hevc, { mode: 'remux', remuxContainer: 'mp4' }); assert.strictEqual(r.p.video.codec, 'hevc'); assert.deepStrictEqual(r.p.audio.map((a) => a.codec), ['aac', 'ac3']); assert.strictEqual(r.plan.attempts[0].label, 'Copy (no re-encode)'); });
+t('remux MP4 -> MKV', () => { const r = convert(h264, { mode: 'remux', remuxContainer: 'mkv' }); assert.strictEqual(r.p.video.codec, 'h264'); assert.strictEqual(r.p.audio[0].codec, 'aac'); });
+t('audio: video -> MP3', () => { const r = convert(h264, { mode: 'audio', audioFormat: 'mp3' }); assert.strictEqual(r.p.video, null); assert.strictEqual(r.p.audio[0].codec, 'mp3'); });
+t('audio: AAC video -> M4A is a copy', () => { const r = convert(h264, { mode: 'audio', audioFormat: 'm4a' }); assert.strictEqual(r.p.audio[0].codec, 'aac'); assert(has(r.plan.attempts[0].args, '-c:a', 'copy')); });
+t('audio: FLAC -> Opus, 5.1 -> Opus, FLAC -> WAV, original copy', () => {
+  assert.strictEqual(convert(song, { mode: 'audio', audioFormat: 'opus' }).p.audio[0].codec, 'opus');
+  const op6 = convert(hevc, { mode: 'audio', audioFormat: 'opus' });
+  assert.strictEqual(op6.p.audio[0].codec, 'opus'); assert.strictEqual(op6.p.audio[0].channels, 6);
+  assert.strictEqual(convert(song, { mode: 'audio', audioFormat: 'wav' }).p.audio[0].codec, 'pcm_s16le');
+  const c = convert(hevc, { mode: 'audio', audioFormat: 'copy' }); assert.strictEqual(c.plan.ext, 'dts');
+});
+t('extra arguments reach the file', () => { const r = convert(h264, { vcodec: 'h264', extraArgs: '-metadata title="My Trip"' }); const j = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', r.out])); assert.strictEqual(j.format.tags.title, 'My Trip'); });
+
+t('quality score: SSIM of a real conversion is high, and lower for a small-file encode', () => {
+  const q = (s) => { const r = convert(h264, s); const m = spawnSync('ffmpeg', B.measureArgs(r.out, h264.path, r.plan, 'ssim', 2), { encoding: 'utf8' }); assert.strictEqual(m.status, 0, m.stderr.slice(-300)); return B.parseMeasure(m.stderr).ssim; };
+  const hi = q({ vcodec: 'h264', quality: 'veryhigh' }), lo = q({ vcodec: 'h264', quality: 'small', resolution: '480' });
+  assert(hi > 0.97, 'high ' + hi); assert(lo < hi, lo + ' < ' + hi);
+});
+t('quality score parsing', () => { assert.deepStrictEqual(B.parseMeasure('[Parsed_libvmaf_4 @ 0x1] VMAF score: 93.412345\n'), { vmaf: 93.412345 }); assert.strictEqual(B.parseMeasure('nothing'), null); });
+t('frame-rate change or deinterlace is not scored', () => { assert(!B.buildPlan(vp9, { fps: '30' }, NONE).comparable); assert(!B.buildPlan(inter, {}, NONE).comparable); assert(B.buildPlan(h264, {}, NONE).comparable); });
+t('overwrite with "keep each file\'s format" on: .mov stays MOV, .mkv stays MKV, others take the chosen format', () => {
+  assert.strictEqual(B.buildPlan(rot, { outMode: 'replace', vcodec: 'hevc', container: 'mp4' }, NONE).ext, 'mp4', 'default: everything becomes the chosen format');
+  const R = { outMode: 'replace', vcodec: 'hevc', container: 'mp4', sameFormat: true };
+  const a = B.buildPlan(rot, R, NONE); assert.strictEqual(a.ext, 'mov'); assert(a.keptFormat); assert(has(a.attempts[0].args, '-tag:v', 'hvc1'));
+  assert.strictEqual(B.buildPlan(hevc, R, NONE).ext, 'mkv'); assert.strictEqual(B.buildPlan(h264, R, NONE).ext, 'mp4');
+  assert.strictEqual(B.buildPlan(inter, R, NONE).ext, 'mp4', '.ts has no kept format'); assert.strictEqual(B.buildPlan(rot, Object.assign({}, R, { sameFormat: false }), NONE).ext, 'mp4');
+  assert.strictEqual(B.buildPlan(rot, { vcodec: 'hevc', container: 'mp4' }, NONE).ext, 'mp4', 'only when overwriting');
+});
+t('overwrite into MOV really produces a MOV with the original audio', () => { const r = convert(rot, { outMode: 'replace', vcodec: 'hevc', container: 'mp4', sameFormat: true }); assert.strictEqual(r.plan.ext, 'mov'); assert.strictEqual(r.p.video.codec, 'hevc'); assert.strictEqual(r.p.audio[0].codec, 'aac'); });
+t('phone tags (place, camera) survive into MP4 and MOV', () => {
+  const src = path.join(OUT, 'tagged.mov');
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', h264.path, '-t', '1', '-c', 'copy', '-movflags', 'use_metadata_tags', '-metadata', 'com.apple.quicktime.location.ISO6709=+41.0705+029.0279+141.301/', '-metadata', 'com.apple.quicktime.model=iPhone 17', src]);
+  const it = { path: src, probe: probe(src), trim: { start: '', end: '' } };
+  for (const c of ['mp4', 'mov']) {
+    const r = convert(it, { vcodec: 'h264', container: c, speed: 'fast' });
+    const j = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', r.out])).format.tags;
+    assert.strictEqual(j['com.apple.quicktime.location.ISO6709'], '+41.0705+029.0279+141.301/', c); assert.strictEqual(j['com.apple.quicktime.model'], 'iPhone 17', c);
+    assert.strictEqual(j.major_brand, c === 'mov' ? 'qt  ' : 'isom', c + ' brand');
+  }
+});
+t('sample testing is opt-in: one fast pass by default, skip-non-shrinking stays on', () => {
+  assert.strictEqual(B.DEFAULTS.scoreSearch, false);
+  assert.strictEqual(B.DEFAULTS.smart, true);
+  assert.strictEqual(B.canSmartSkip({ vcodec: 'hevc', scoreSearch: false, smart: true }, h264, B.buildPlan(h264, { vcodec: 'hevc' }, NONE)), true);
+  assert.strictEqual(B.canSmartSkip({ vcodec: 'h264', scoreSearch: false, smart: true }, hevc, B.buildPlan(hevc, { vcodec: 'h264' }, NONE)), false);
+});
+t('a converted file is marked, and a marked file is not converted again with the same codec', () => {
+  const r = convert(h264, { vcodec: 'hevc', container: 'mp4', speed: 'fast' }); assert(r.p.ffTag, 'mp4 carries the mark');
+  const k = convert(h264, { vcodec: 'hevc', container: 'mkv', speed: 'fast' }); assert(k.p.ffTag, 'mkv carries the mark');
+  assert(!h264.probe.ffTag);
+  const it = { path: r.out, probe: r.p, trim: { start: '', end: '' } };
+  const same = { vcodec: 'hevc', container: 'mp4' };
+  assert.strictEqual(B.alreadyConverted(same, it, B.buildPlan(it, same, NONE)), true);
+  assert.strictEqual(B.alreadyConverted({ vcodec: 'h264' }, it, B.buildPlan(it, { vcodec: 'h264' }, NONE)), false, 'another codec is a real request');
+  assert.strictEqual(B.alreadyConverted(Object.assign({ resolution: '480' }, same), it, B.buildPlan(it, Object.assign({ resolution: '480' }, same), NONE)), false, 'so is a resize');
+  assert.strictEqual(B.alreadyConverted(Object.assign({ smart: false }, same), it, B.buildPlan(it, Object.assign({ smart: false }, same), NONE)), false, 'and switching the skip off');
+  assert.strictEqual(B.alreadyConverted(same, h264, B.buildPlan(h264, same, NONE)), false);
+});
+t('package.json version matches main.js APP_VERSION', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+  const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
+  const m = /const APP_VERSION = '([^']+)'/.exec(mainSrc);
+  assert(m && m[1] === pkg.version, `${m && m[1]} !== ${pkg.version}`);
+});
+t('quality levels are plain CQ/CRF in the plan; the score search lives in the runner', () => { const a = B.buildPlan(hevc, { vcodec: 'hevc' }, NONE); assert(a.attempts[0].args.includes('-crf')); assert.deepStrictEqual(B.SMART_VMAF, { veryhigh: 96, high: 94, medium: 91, small: 87 }); });
+t('quality score pairs frames by order (uneven phone frame times)', () => assert(B.measureArgs('o.mp4', 's.mov', B.buildPlan(h264, {}, NONE), 'vmaf', 4).join(' ').includes('setpts=N*40000')));
+t('quality search range stays inside what the encoder accepts', () => { assert.deepStrictEqual(B.qualityRange('nvenc', 'hevc'), [15, 41]); assert.deepStrictEqual(B.qualityRange('cpu', 'av1'), [18, 48]); assert(B.qualityRange('amf', 'av1')[1] <= 255); });
+t('Recycle Bin: finds the original by path and time in a simulated bin ($I version 2)', () => {
+  const R = require('../src/recycle'); const bin = path.join(OUT, 'bin', 'S-1-5-21-1'); fs.mkdirSync(bin, { recursive: true });
+  const mk = (id, orig, when) => { const pth = Buffer.from(orig + '\0', 'utf16le'); const b = Buffer.alloc(28 + pth.length); b.writeBigInt64LE(2n, 0); b.writeBigInt64LE(123n, 8); b.writeBigInt64LE(BigInt(when + 11644473600000) * 10000n, 16); b.writeUInt32LE(pth.length / 2, 24); pth.copy(b, 28); fs.writeFileSync(path.join(bin, '$I' + id), b); fs.writeFileSync(path.join(bin, '$R' + id), 'data' + id); };
+  const now = Date.now(); mk('AAA111.mov', 'D:\\Clips\\Trip.mov', now - 3600000); mk('BBB222.mov', 'D:\\Clips\\Trip.mov', now); mk('CCC333.mov', 'D:\\Clips\\Other.mov', now);
+  const info = R.parseRecycleInfo(fs.readFileSync(path.join(bin, '$IBBB222.mov'))); assert.strictEqual(info.path, 'D:\\Clips\\Trip.mov'); assert(Math.abs(info.time - now) < 2);
+  process.env.FRAMEFORGE_RECYCLE = path.join(OUT, 'bin');
+  const f = R.recycleFind('d:\\clips\\trip.mov', now - 1000); assert(f && f.data.endsWith('$RBBB222.mov'), JSON.stringify(f));
+  assert.strictEqual(R.recycleFind('D:\\Clips\\Trip.mov', now + 60000), null); assert.strictEqual(R.recycleFind('D:\\Clips\\Missing.mov', 0), null);
+  delete process.env.FRAMEFORGE_RECYCLE;
+});
+console.log('GPU command lines parse (succeeds on real GPU or stops only at missing GPU/codec)');
+for (const [it, s] of [[h264, { vcodec: 'hevc', resolution: '720' }], [inter, { vcodec: 'h264' }], [hevc, { vcodec: 'av1', container: 'mkv' }]]) {
+  for (const a of B.buildPlan(it, s, ALL).attempts.filter((x) => x.hw !== 'cpu')) {
+    const r = spawnSync('ffmpeg', [...a.args, path.join(OUT, 'gpu.' + (s.container || 'mp4'))], { encoding: 'utf8' });
+    const err = r.stderr.trim().split('\n').filter((l) => !/^\s*$/.test(l));
+    const bad = err.filter((l) => /Unrecognized option|Option not found|No such filter|Error (parsing|applying) option|Invalid argument.*option|Unable to parse|not found for filter|Unknown (encoder|decoder)|Undefined constant/i.test(l));
+    const note = r.status === 0 ? 'encoded on real GPU' : (err.find((l) => /cuda|nvenc|nvidia|MFX|qsv|libva|device|Cannot load|hwaccel|unsupported|not supported/i.test(l)) || err[0] || 'stopped').replace(/^\[[^\]]+\]\s*/, '').slice(0, 70);
+    t(`${a.label} [${s.vcodec}]: ${note}`, () => { assert.deepStrictEqual(bad, []); });
+  }
+}
+try { fs.rmSync(OUT, { recursive: true, force: true }); } catch {}
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

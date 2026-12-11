@@ -1,0 +1,19 @@
+{
+  "name": "frameforge",
+  "version": "1.0.0",
+  "description": "A daily-use FFmpeg front end with NVIDIA and Intel hardware acceleration",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node tests/run.js"
+  },
+  "keywords": [],
+  "author": "Ilker Yenice",
+  "license": "UNLICENSED",
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "pe-library": "^2.0.3",
+    "resedit": "^3.1.1"
+  },
+  "productName": "FrameForge"
+}

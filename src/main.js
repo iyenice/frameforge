@@ -1,0 +1,774 @@
+'use strict';
+const { app, BrowserWindow, ipcMain, dialog, shell, powerSaveBlocker, net } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { spawn, execFile } = require('child_process');
+const B = require('./builder');
+const { parseProbe } = require('./probe');
+
+const APP_VERSION = '1.0.0';
+const MEDIA_EXT = new Set(('mp4 m4v mov mkv webm avi wmv flv ts m2ts mts mpg mpeg vob 3gp ogv mxf f4v divx asf dv ' +
+  'mp3 m4a aac flac wav ogg opus wma ac3 eac3 dts mka aiff aif').split(' '));
+const isWin = process.platform === 'win32';
+const exe = (n) => (isWin ? n + '.exe' : n);
+
+let win = null;
+let settings = null;
+let caps = { ready: false, nvenc: {}, qsv: {}, amf: {}, gpus: [], reasons: {} };
+const userDir = () => app.getPath('userData');
+const settingsFile = () => path.join(userDir(), 'settings.json');
+const logFile = () => path.join(userDir(), 'frameforge.log');
+
+function log(line) { try { fs.appendFileSync(logFile(), `[${new Date().toISOString()}] ${line}\n`); } catch {} }
+function send(ch, data) { if (win && !win.isDestroyed()) win.webContents.send(ch, data); }
+
+// ---------- binaries ----------
+const ffDir = () => path.join(path.dirname(process.execPath), 'ffmpeg');
+function findBin(name) {
+  const cands = [];
+  if (process.env.FRAMEFORGE_BIN) cands.push(path.join(process.env.FRAMEFORGE_BIN, exe(name)));
+  cands.push(path.join(ffDir(), exe(name)));           // the user-replaceable folder next to FrameForge.exe
+  cands.push(path.join(process.resourcesPath || '', 'bin', exe(name)));
+  cands.push(path.join(__dirname, '..', 'resources', 'bin', exe(name)));
+  for (const c of cands) { try { if (fs.statSync(c).isFile()) return c; } catch {} }
+  return exe(name); // fall back to PATH
+}
+let FFMPEG = 'ffmpeg', FFPROBE = 'ffprobe';
+
+function run(file, args, timeoutMs) {
+  return new Promise((resolve) => {
+    execFile(file, args, { timeout: timeoutMs || 30000, maxBuffer: 32 * 1024 * 1024, windowsHide: true },
+      (err, stdout, stderr) => resolve({ ok: !err, code: err ? err.code : 0, stdout: String(stdout || ''), stderr: String(stderr || ''), err }));
+  });
+}
+
+// ---------- settings ----------
+function loadSettings() {
+  let s = {};
+  try { s = JSON.parse(fs.readFileSync(settingsFile(), 'utf8')); } catch {}
+  settings = { current: Object.assign({}, B.DEFAULTS, s.current || {}), presets: Array.isArray(s.presets) ? s.presets : [], lastFfCheck: s.lastFfCheck || 0, hwCache: s.hwCache || null };
+}
+function saveSettings() {
+  try {
+    fs.mkdirSync(userDir(), { recursive: true });
+    const tmp = settingsFile() + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(settings, null, 1)); fs.renameSync(tmp, settingsFile());
+  } catch (e) { log('settings save failed: ' + e.message); }
+}
+
+// ---------- hardware detection ----------
+async function detectHardware(force) {
+  const fake = process.env.FRAMEFORGE_FAKE_CAPS; // tests only, e.g. "nvenc:hevc,qsv:h264"
+  const out = { ready: true, nvenc: {}, qsv: {}, amf: {}, gpus: [], reasons: {} };
+  // what this ffmpeg build contains (it may have been replaced by the user)
+  const names = (txt, re) => (txt.match(re) || []).map((l) => l.trim().split(/\s+/)[1]).filter((n) => n !== '=');
+  const gpuQuery = isWin && fake == null
+    ? run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        '(Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name)`t$($_.DriverVersion)" }) -join "|"'], 15000)
+    : Promise.resolve({ ok: false, stdout: '' });
+  const [encs, filts, gpuRes] = await Promise.all([
+    run(FFMPEG, ['-hide_banner', '-encoders'], 20000),
+    run(FFMPEG, ['-hide_banner', '-filters'], 20000),
+    gpuQuery,
+  ]);
+  if (process.env.FRAMEFORGE_FAKE_FILTER) (out.fakeFilter = process.env.FRAMEFORGE_FAKE_FILTER);
+  if (encs.ok) out.enc = names(encs.stdout, /^ [VAS][A-Z.]{5} +\S+/gm);
+  if (filts.ok) out.filters = names(filts.stdout, /^ [A-Z.]{2,3} +\S+ +\S+->\S+/gm);
+  let gpuSig = '';
+  if (gpuRes.ok && gpuRes.stdout.trim()) {
+    const rows = gpuRes.stdout.trim().split('|').map((x) => x.trim()).filter(Boolean);
+    out.gpus = rows.map((r) => r.split('\t')[0].trim()).filter(Boolean);
+    gpuSig = rows.join('|');
+  }
+  if (fake != null) {
+    for (const t of fake.split(',').filter(Boolean)) { const [h, c] = t.split(':'); out[h][c] = true; }
+  } else {
+    let cacheKey = '';
+    const probeSig = ['nvenc', 'qsv', 'amf'].map((h) => B.probeArgs(h, 'hevc').join(' ')).join(';');
+    try { const st = fs.statSync(FFMPEG); cacheKey = `${APP_VERSION}|${FFMPEG}|${st.size}|${Math.round(st.mtimeMs)}|${gpuSig}|${probeSig}`; } catch {}
+    const c = !force && !process.env.FRAMEFORGE_FAKE_FILTER && cacheKey && (!isWin || gpuSig) && settings && settings.hwCache && settings.hwCache.key === cacheKey ? settings.hwCache : null;
+    if (c) {
+      out.nvenc = Object.assign({}, c.nvenc);
+      out.qsv = Object.assign({}, c.qsv);
+      out.amf = Object.assign({}, c.amf);
+      out.reasons = Object.assign({}, c.reasons);
+      log('hardware (cached): ' + JSON.stringify(out));
+    } else {
+      const encSet = Array.isArray(out.enc) ? new Set(out.enc) : null;
+      const tasks = [];
+      for (const hw of ['nvenc', 'qsv', 'amf']) {
+        for (const codec of ['h264', 'hevc', 'av1']) {
+          const encName = codec + '_' + hw;
+          if (encSet && !encSet.has(encName)) { out[hw][codec] = false; out.reasons[hw + ':' + codec] = 'not in this ffmpeg build'; continue; }
+          tasks.push(run(FFMPEG, B.probeArgs(hw, codec), 20000).then((r) => {
+            out[hw][codec] = r.ok;
+            if (!r.ok) out.reasons[hw + ':' + codec] = (r.stderr.trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' | ') || String(r.err && r.err.message)).slice(0, 400);
+          }));
+        }
+      }
+      await Promise.all(tasks);
+      if (cacheKey && (!isWin || gpuSig) && !process.env.FRAMEFORGE_FAKE_FILTER && settings) {
+        settings.hwCache = { key: cacheKey, nvenc: out.nvenc, qsv: out.qsv, amf: out.amf, reasons: out.reasons };
+        saveSettings();
+      }
+      log('hardware: ' + JSON.stringify(out));
+    }
+  }
+  if (out.fakeFilter && out.filters) out.filters.push(out.fakeFilter);
+  caps = out;
+  send('caps', caps);
+  return caps;
+}
+
+// ---------- probing ----------
+async function probeFile(file) {
+  const r = await run(FFPROBE, ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file], 60000);
+  if (!r.ok) return { error: 'ffmpeg cannot read this file (' + ((r.stderr.trim().split(/\r?\n/).pop() || '').split(': ').pop() || 'unknown format').slice(0, 120) + ')' };
+  let j; try { j = JSON.parse(r.stdout); } catch { return { error: 'Cannot read this file' }; }
+  return parseProbe(j);
+}
+
+function expand(paths) {
+  const files = [];
+  const walk = (d, depth) => {
+    let ents = []; try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    ents.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    for (const e of ents) {
+      if (e.name.startsWith('.') || e.name === '@eaDir' || e.name === '#recycle') continue;
+      const f = path.join(d, e.name);
+      if (e.isDirectory()) { const low = e.name.toLowerCase(); if (depth < 8 && low !== 'converted' && low !== 'frameforge originals') walk(f, depth + 1); }
+      else if (MEDIA_EXT.has(path.extname(e.name).slice(1).toLowerCase())) files.push(f);
+    }
+  };
+  for (const p of paths) {
+    let st; try { st = fs.statSync(p); } catch { continue; }
+    if (st.isDirectory()) walk(p, 0); else files.push(p);
+  }
+  return [...new Set(files)];
+}
+
+let nextId = 1;
+async function addPaths(paths) {
+  const files = expand(paths || []);
+  const items = new Array(files.length);
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(4, files.length) }, async () => {
+    while (i < files.length) {
+      const k = i++; const f = files[k];
+      const pr = await probeFile(f);
+      items[k] = { id: nextId++, path: f, name: path.basename(f), dir: path.dirname(f), probe: pr.error ? null : pr, error: pr.error || null };
+    }
+  }));
+  return items;
+}
+
+// ---------- output naming ----------
+const reserved = new Set();
+const isReplace = (s) => s.outMode === 'replace' && s.mode !== 'audio';
+function outputPath(item, s, ext) {
+  const srcDir = path.dirname(item.path);
+  if (isReplace(s)) { // result takes the original's place (same name, new extension if the format changes)
+    const srcExt = path.extname(item.path).slice(1).toLowerCase();
+    // same format as the original (.MOV, .m4v ...): take its exact name, extension included
+    if (srcExt === ext || (srcExt === 'm4v' && ext === 'mp4')) return item.path;
+    const same = path.join(srcDir, path.basename(item.path, path.extname(item.path)) + '.' + ext);
+    if (same.toLowerCase() === item.path.toLowerCase() || !(reserved.has(same.toLowerCase()) || fs.existsSync(same))) return same;
+  }
+  const dir = isReplace(s) ? srcDir : s.outMode === 'custom' && s.outDir ? s.outDir : s.outMode === 'same' ? srcDir : path.join(srcDir, 'converted');
+  const base = path.basename(item.path, path.extname(item.path)) + (s.suffix || '');
+  let cand = path.join(dir, base + '.' + ext), n = 1;
+  const taken = (f) => reserved.has(f.toLowerCase()) || fs.existsSync(f) || f.toLowerCase() === item.path.toLowerCase();
+  while (taken(cand)) cand = path.join(dir, `${base} (${n++}).${ext}`);
+  return cand;
+}
+
+// ---------- queue ----------
+let watchReplaceOk = false;
+let queue = [], running = new Set(), busy = false, cancelled = false, blocker = null, activeSettings = null, activeWorkers = 1, capsPromise = null;
+let replaceBatchReset = false;
+const pathStats = {}; // attempt label -> { ok, fail } for this session
+
+function runAttempt(job, attempt, tmpOut, duration, rawArgs, silent) {
+  return new Promise((resolve) => {
+    if (cancelled || job.cancel) return resolve({ ok: false, err: 'Cancelled' });
+    const args = rawArgs || [...attempt.args, tmpOut];
+    log(`#${job.id} try "${attempt.label}": ${B.commandLine(FFMPEG, args)}`);
+    const child = spawn(FFMPEG, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    running.add(child);
+    let err = '', buf = '', last = 0, settled = false; const st = {};
+    const finish = (res) => { if (settled) return; settled = true; running.delete(child); resolve(res); };
+    child.stdout.on('data', (d) => {
+      if (silent) return;
+      buf += d; let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+        const eq = line.indexOf('='); if (eq < 0) continue;
+        st[line.slice(0, eq)] = line.slice(eq + 1);
+        if (line.startsWith('progress=') && Date.now() - last > 200) {
+          last = Date.now();
+          const t = (parseInt(st.out_time_us || st.out_time_ms, 10) || 0) / 1e6;
+          const speed = parseFloat(st.speed) || 0;
+          const pct = duration ? Math.max(0, Math.min(99.9, (t / duration) * 100)) : 0;
+          send('job', { id: job.id, state: 'running', pct, fps: parseFloat(st.fps) || 0, speed,
+            eta: duration && speed ? Math.max(0, (duration - t) / speed) : null, label: attempt.label });
+        }
+      }
+    });
+    child.stderr.on('data', (d) => { err = (err + d).slice(-20000); });
+    child.on('error', (e) => finish({ ok: false, err: 'Could not start ffmpeg: ' + e.message }));
+    child.on('close', (code) => finish({ ok: code === 0, err: err.trim() }));
+  });
+}
+
+// ---------- target quality score: find the CQ/CRF that reaches the wanted score on short samples ----------
+// The result can start one or two frames before or after the source (seeking, encoder delay). Find the
+// offset that lines them up, on a small copy of the first second, in a single ffmpeg pass before scoring.
+async function alignOffset(job, outFile, srcFile, plan) {
+  if (cancelled || job.cancel) return { d: 0, r: 0 };
+  const single = await runAttempt(job, { label: 'align', args: [] }, null, 0, B.alignAllArgs(outFile, srcFile, plan), true);
+  let best = single.ok ? B.parseAlignAll(single.err) : null;
+  if (!best) {
+    best = { d: 0, r: 0 }; let top = -1;
+    for (const off of B.ALIGN_OFFSETS) {
+      if (cancelled || job.cancel) break;
+      const r = await runAttempt(job, { label: 'align', args: [] }, null, 0, B.measureArgs(outFile, srcFile, plan, 'align', 2, off), true);
+      const q = r.ok ? B.parseMeasure(r.err) : null;
+      if (q && q.psnr > top + 0.3) { top = q.psnr; best = off; }
+      if (off.d === 0 && off.r === 0 && q && q.psnr >= 38) break;
+    }
+  }
+  if (best.d || best.r) log(`#${job.id} frames lined up by skipping ${best.d} in the result, ${best.r} in the source`);
+  return best;
+}
+function vmafThreads() { return Math.max(2, Math.floor(os.cpus().length / Math.max(1, activeWorkers))); }
+async function measureFile(job, outFile, srcFile, plan, metric, off) {
+  const r = await runAttempt(job, { label: 'measure', args: [] }, null, 0, B.measureArgs(outFile, srcFile, plan, metric, vmafThreads(), off), true);
+  const q = r.ok ? B.parseMeasure(r.err) : null;
+  if (!q) log(`#${job.id} ${metric} sample measurement failed: ${r.err.split(/\r?\n/).slice(-2).join(' | ')}`);
+  return q ? (q.vmaf != null ? q.vmaf : q.ssim) : null;
+}
+async function findQuality(job, item, s, lane) {
+  const full = B.buildPlan(item, Object.assign({}, s, { rateMode: 'quality', quality: 'high' }), caps, lane);
+  if (full.error || !full.comparable || !full.duration) return null;
+  const dur = full.duration, n = dur >= 20 ? 3 : dur >= 8 ? 2 : 1, len = Math.min(4, dur / n);
+  const starts = Array.from({ length: n }, (_x, i) => Math.max(0, full.trim.start + (dur * (i + 0.5)) / n - len / 2));
+  let metric = (caps.filters || []).includes('libvmaf') ? 'vmaf' : 'ssim';
+  const want = s.rateMode === 'vmaf' ? Math.max(70, Math.min(99, Number(s.targetVmaf) || 93)) : B.SMART_VMAF[s.quality] || 94;
+  const initTier = s.rateMode === 'vmaf' ? (want >= 95 ? 'veryhigh' : want >= 93 ? 'high' : want >= 89 ? 'medium' : 'small') : (B.SMART_VMAF[s.quality] ? s.quality : 'high');
+  const firstHw = full.attempts[0] && full.attempts[0].hw;
+  const initQ = s.rateMode === 'vmaf' && firstHw && !(firstHw === 'amf' && full.codec === 'av1')
+    ? B.initialSearchQ(firstHw, full.codec, Object.assign({}, s, { targetVmaf: want })) : null;
+  const goal = () => (metric === 'vmaf' ? want : 1 - (100 - want) * 0.004), slope = () => (metric === 'vmaf' ? 1.5 : 0.003), tol = () => (metric === 'vmaf' ? 0.7 : 0.002);
+  const canSkip = B.canSmartSkip(s, item, full);
+  const srcVideoBytes = full.srcKbps ? full.srcKbps * 125 * dur : 0;
+  let hw = null, label = null, q = null, range = null, prevQ = null, prevScore = null, pendingScore = null;
+  const tried = new Map(), sizes = new Map(), offs = [];
+  const tmp = path.join(os.tmpdir(), `ff-sample-${process.pid}-${job.id}`);
+  const scoreSample = async (k, out, plan, allowFallback) => {
+    try {
+      if (cancelled || job.cancel) return null;
+      if (!offs[k]) {
+        const off = await alignOffset(job, out, item.path, plan);
+        if (cancelled || job.cancel) return null;
+        offs[k] = off;
+      }
+      let sc = await measureFile(job, out, item.path, plan, metric, offs[k]);
+      if (cancelled || job.cancel) return null;
+      if (sc == null && allowFallback && metric === 'vmaf') { metric = 'ssim'; tried.clear(); prevQ = null; prevScore = null; sc = await measureFile(job, out, item.path, plan, metric, offs[k]); }
+      return sc;
+    } finally { try { fs.unlinkSync(out); } catch {} }
+  };
+  try {
+    for (let probe = 0; probe < 4; probe++) {
+      let bytes = 0, failed = false, worst = Infinity;
+      pendingScore = null;
+      for (let k = 0; k < starts.length; k++) {
+        if (cancelled || job.cancel) return null;
+        send('job', { id: job.id, state: 'running', pct: ((probe * starts.length + k) / (4 * starts.length)) * 100, label: `Finding quality (try ${probe + 1} of up to 4)` });
+        const sItem = Object.assign({}, item, { trim: { start: starts[k].toFixed(3), end: Math.max(0, starts[k] + len).toFixed(3) } });
+        const sSet = Object.assign({}, s, { _sample: true, rateMode: 'quality', quality: q != null || initQ != null ? 'custom' : initTier, customQ: q != null ? q : initQ, audioMode: 'none', subsMode: 'none', smart: false, extraArgs: s.extraArgs });
+        if (hw) sSet.hw = hw;
+        const plan = B.buildPlan(sItem, sSet, caps, lane);
+        if (plan.error) return null;
+        const out = `${tmp}-${probe}-${k}.${plan.ext}`;
+        const ordered = label ? [...plan.attempts.filter((x) => x.label === label), ...plan.attempts.filter((x) => x.label !== label)] : plan.attempts;
+        let ok = false;
+        for (const a of ordered) {
+          if (cancelled || job.cancel) break;
+          const ps = pathStats[a.label] || (pathStats[a.label] = { ok: 0, fail: 0 });
+          if (a !== ordered[ordered.length - 1] && !ps.ok && ps.fail >= 2) continue;
+          const r = await runAttempt(job, a, out, 0, null, true);
+          if (cancelled || job.cancel) { try { fs.unlinkSync(out); } catch {} break; }
+          if (r.ok) { ps.ok++; ok = true; label = a.label; hw = a.hw; break; }
+          ps.fail++;
+          try { fs.unlinkSync(out); } catch {}
+        }
+        if (!ok) return null;
+        try { bytes += fs.statSync(out).size; } catch {}
+        if (pendingScore) {
+          const prevSc = await pendingScore;
+          pendingScore = null;
+          if (prevSc == null) { try { fs.unlinkSync(out); } catch {} failed = true; break; }
+          worst = Math.min(worst, prevSc);
+        }
+        // On the very first sample, score synchronously to confirm libvmaf/ssim metric before pipelining.
+        if (probe === 0 && k === 0) {
+          const sc0 = await scoreSample(k, out, plan, true);
+          if (sc0 == null) { failed = true; break; }
+          worst = Math.min(worst, sc0);
+        } else {
+          pendingScore = scoreSample(k, out, plan, false);
+        }
+      }
+      if (pendingScore) {
+        const lastSc = await pendingScore;
+        pendingScore = null;
+        if (lastSc == null) failed = true; else worst = Math.min(worst, lastSc);
+      }
+      if (failed || cancelled || job.cancel) return null;
+      if (q == null) {
+        q = initQ != null ? B.qualityValue(hw, full.codec, { quality: 'custom', customQ: initQ }) : B.qualityValue(hw, full.codec, { quality: initTier });
+        range = B.qualityRange(hw, full.codec);
+      }
+      const score = worst; // the hardest sample decides: an easy part must not hide a hard one
+      const estBytes = (bytes / (starts.length * len)) * dur;
+      tried.set(q, score); sizes.set(q, estBytes);
+      log(`#${job.id} quality search: Q ${q} -> ${metric} ${score.toFixed(4)} (goal ${goal()}) est=${Math.round(estBytes)}B`);
+      if (Math.abs(score - goal()) <= tol()) break;
+      // Early stop: if even at this below-goal quality the video is already >=92% of source video, lowering Q will only make it bigger.
+      if (canSkip && srcVideoBytes > 0 && score < goal() - tol() && estBytes >= srcVideoBytes * 0.92) {
+        log(`#${job.id} quality search stopped early: already ${Math.round((estBytes / srcVideoBytes) * 100)}% of source video below goal`);
+        break;
+      }
+      let curSlope = slope();
+      if (prevQ != null && q !== prevQ) {
+        const ds = prevScore - score, dq = q - prevQ;
+        const minDs = metric === 'vmaf' ? 0.15 : 0.0005;
+        if (ds * dq > 0 && Math.abs(ds) >= minDs) {
+          const lo = metric === 'vmaf' ? 0.35 : 0.0008, hi = metric === 'vmaf' ? 4.0 : 0.01;
+          curSlope = Math.max(lo, Math.min(hi, ds / dq));
+        }
+      }
+      prevQ = q; prevScore = score;
+      let step = Math.round((score - goal()) / curSlope);
+      if (!step) step = score > goal() ? 1 : -1;
+      let next = Math.max(range[0], Math.min(range[1], q + step));
+      while (tried.has(next) && next !== q) next += step > 0 ? -1 : 1; // walk back toward q to an untried value
+      if (next === q || tried.has(next)) break;
+      q = next;
+    }
+  } finally {
+    if (pendingScore) { try { await pendingScore; } catch {} pendingScore = null; }
+    for (let p = 0; p < 4; p++) for (let k = 0; k < starts.length; k++) for (const e of ['mp4', 'mkv', 'mov', 'webm']) { try { fs.unlinkSync(`${tmp}-${p}-${k}.${e}`); } catch {} }
+  }
+  if (!tried.size) return null;
+  const okQ = [...tried].filter(([, sc]) => sc >= goal() - tol()).map(([k]) => k);
+  const eps = metric === 'vmaf' ? 0.05 : 0.0002;
+  const best = okQ.length ? Math.max(...okQ)
+    : [...tried].reduce((a, b) => (b[1] > a[1] + eps || (Math.abs(b[1] - a[1]) <= eps && b[0] < a[0])) ? b : a)[0];
+  const reached = okQ.length > 0 || tried.get(best) >= goal() - 4 * tol();
+  return { reached, q: best, hw, label, score: tried.get(best), metric, want, estBytes: Math.round(sizes.get(best) || 0) };
+}
+
+// Quality score of the result against its source. Never fails the job.
+async function measure(job, item, plan, outFile) {
+  const tries = (caps.filters || []).includes('libvmaf') ? ['vmaf', 'ssim'] : ['ssim'];
+  send('job', { id: job.id, state: 'running', pct: 0, label: 'Measuring quality' });
+  const off = await alignOffset(job, outFile, item.path, plan);
+  for (const metric of tries) {
+    if (cancelled || job.cancel) return null;
+    const label = 'Measuring quality (' + metric.toUpperCase() + ')';
+    send('job', { id: job.id, state: 'running', pct: 0, label });
+    const r = await runAttempt(job, { label, args: [] }, null, plan.duration, B.measureArgs(outFile, item.path, plan, metric, vmafThreads(), off));
+    const q = r.ok ? B.parseMeasure(r.err) : null;
+    if (q) return q;
+    log(`#${job.id} ${metric} measurement failed: ${r.err.split(/\r?\n/).slice(-3).join(' | ')}`);
+  }
+  return null;
+}
+
+// Resilient move: retries brief Windows AV/Explorer locks and handles cross-volume (EXDEV) moves.
+async function moveFile(src, dst) {
+  for (let i = 0; ; i++) {
+    try { fs.renameSync(src, dst); return; }
+    catch (e) {
+      if (e && e.code === 'EXDEV') { fs.copyFileSync(src, dst); fs.unlinkSync(src); return; }
+      if (!e || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code) || i >= 4) throw e;
+      await new Promise((r) => setTimeout(r, 60 * (i + 1)));
+    }
+  }
+}
+
+// Replace mode: check the result, move the original out of the way (Recycle Bin, or a
+// "FrameForge originals" folder where there is no bin, e.g. a NAS share), then take its place.
+async function replaceOriginal(item, s, plan, tmpOut, finalOut, size) {
+  const drop = (why) => { try { fs.unlinkSync(tmpOut); } catch {} return { kept: why }; };
+  if (s.mode === 'video' && item.probe.size && size >= item.probe.size) return drop('the result was not smaller');
+  const pr = await probeFile(tmpOut);
+  if (pr.error) return drop('the result could not be read back');
+  if (plan.duration && pr.duration && Math.abs(pr.duration - plan.duration) > Math.max(1, plan.duration * 0.02)) return drop('the result has a different length');
+  if (item.probe.video && !pr.video) return drop('the result has no video');
+  let note = null; const rec = { original: item.path, placed: finalOut, size, at: Date.now(), where: 'bin' };
+  try { if (process.env.FRAMEFORGE_NO_TRASH) throw new Error('test'); await shell.trashItem(item.path); }
+  catch {
+    try {
+      const keep = path.join(path.dirname(item.path), 'FrameForge originals');
+      fs.mkdirSync(keep, { recursive: true });
+      let dst = path.join(keep, path.basename(item.path)), n = 1;
+      while (fs.existsSync(dst)) dst = path.join(keep, `${path.basename(item.path, path.extname(item.path))} (${n++})${path.extname(item.path)}`);
+      await moveFile(item.path, dst); rec.where = 'folder'; rec.backup = dst;
+      note = 'No Recycle Bin here: the original was moved to the "FrameForge originals" folder.';
+    } catch (e) {
+      const alt = outputPath(item, Object.assign({}, s, { outMode: 'same' }), plan.ext);
+      await moveFile(tmpOut, alt);
+      return { out: alt, note: 'The original could not be moved (' + e.code + '), so the result was saved next to it.' };
+    }
+  }
+  try {
+    await moveFile(tmpOut, finalOut);
+  } catch (e) {
+    // Original was already moved out of the way; try to restore it before reporting the error.
+    let restoredOrig = false;
+    try {
+      const back = rec.where === 'folder' ? (fs.existsSync(rec.backup) ? { data: rec.backup } : null) : recycleFind(rec.original, rec.at);
+      if (back) { await moveFile(back.data, rec.original); if (back.info) { try { fs.unlinkSync(back.info); } catch {} } restoredOrig = true; }
+    } catch {}
+    if (!restoredOrig) {
+      if (replaceBatchReset) { undoLog = { started: Date.now(), entries: [] }; replaceBatchReset = false; }
+      undoLog.entries.push(rec); saveUndo();
+    }
+    throw e;
+  }
+  if (replaceBatchReset) { undoLog = { started: Date.now(), entries: [] }; replaceBatchReset = false; }
+  undoLog.entries.push(rec); saveUndo();
+  return { out: finalOut, note };
+}
+
+// ---------- undo for Replace originals (last batch) ----------
+let undoLog = { started: 0, entries: [] };
+const undoFile = () => path.join(userDir(), 'last-replace.json');
+function saveUndo() {
+  try {
+    fs.mkdirSync(userDir(), { recursive: true });
+    const tmp = undoFile() + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(undoLog)); fs.renameSync(tmp, undoFile());
+  } catch (e) { log('undo save failed: ' + e.message); }
+  send('undo', undoLog.entries.length);
+}
+function loadUndo() { try { const j = JSON.parse(fs.readFileSync(undoFile(), 'utf8')); if (Array.isArray(j.entries)) undoLog = j; } catch {} }
+const { recycleFind } = require('./recycle');
+async function undoReplace() {
+  if (busy || running.size) return { restored: 0, failed: ['Wait until the current conversion finishes.'], restoredPaths: [] };
+  const failed = [], restoredPaths = []; let restored = 0;
+  for (const e of [...undoLog.entries].reverse()) {
+    try {
+      const src = e.where === 'folder' ? (fs.existsSync(e.backup) ? { data: e.backup } : null) : recycleFind(e.original, e.at);
+      if (!src) throw new Error('the original is no longer in the ' + (e.where === 'folder' ? '"FrameForge originals" folder' : 'Recycle Bin'));
+      if (e.original.toLowerCase() !== e.placed.toLowerCase() && fs.existsSync(e.original)) throw new Error('a file already exists at the original path');
+      let aside = null;
+      if (fs.existsSync(e.placed)) {
+        if (fs.statSync(e.placed).size !== e.size) throw new Error('the converted file was changed since');
+        aside = e.placed + '.ff-undo'; await moveFile(e.placed, aside);
+      }
+      try { await moveFile(src.data, e.original); }
+      catch (err) { if (aside) { try { await moveFile(aside, e.placed); } catch {} } throw err; }
+      if (src.info) { try { fs.unlinkSync(src.info); } catch {} }
+      if (aside) { try { await shell.trashItem(aside); } catch { try { fs.unlinkSync(aside); } catch {} } }
+      if (e.backup) { try { fs.rmdirSync(path.dirname(e.backup)); } catch {} } // only goes if it is empty
+      restored++;
+      restoredPaths.push(e.original.toLowerCase());
+    } catch (err) { failed.push(Object.assign({}, e, { error: err.message })); log('undo failed for ' + e.original + ': ' + err.message); }
+  }
+  undoLog.entries = failed.reverse().map(({ error, ...rest }) => rest); saveUndo();
+  return { restored, failed: failed.map((f) => path.basename(f.original) + ': ' + f.error), restoredPaths };
+}
+
+// ---------- newer ffmpeg available? ----------
+const FF_VER_URL = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.ver';
+const FF_PAGE = 'https://www.gyan.dev/ffmpeg/builds/';
+let ffVersionLine = '', ffVersionPromise = null;
+function newer(a, b) { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < Math.max(x.length, y.length); i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; }
+async function checkFfmpegUpdate() {
+  if (ffVersionPromise) await ffVersionPromise;
+  const cur = (/ffmpeg version n?(\d+(?:\.\d+)+)/.exec(ffVersionLine) || [])[1];
+  if (!cur) return { current: null, note: 'This ffmpeg is a development build; its version cannot be compared.' };
+  try {
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 10000);
+    const res = await net.fetch(FF_VER_URL, { signal: ctl.signal }); clearTimeout(to);
+    const latest = (await res.text()).trim();
+    if (!res.ok || !/^\d+(\.\d+)+$/.test(latest)) throw new Error('unexpected answer');
+    const out = { current: cur, latest, newer: newer(latest, cur) };
+    log('ffmpeg update check: ' + JSON.stringify(out)); send('ff-update', out); return out;
+  } catch (e) { log('ffmpeg update check failed: ' + e.message); return { current: cur, error: 'Could not reach gyan.dev to check.' }; }
+}
+
+// ---------- watch folder (while the app is open) ----------
+let watcher = null, watchDir = '', watchSeen = new Map(), watchDone = new Map(); const produced = new Map();
+function stopWatch() {
+  if (watcher) { try { watcher.close(); } catch {} }
+  for (const st of watchSeen.values()) if (st.tick) clearInterval(st.tick);
+  watcher = null; watchDir = ''; watchReplaceOk = false; watchSeen.clear(); watchDone.clear(); produced.clear(); send('watch', { dir: '' });
+}
+function startWatch(dir) {
+  stopWatch();
+  try { watcher = fs.watch(dir, { recursive: true }, (_ev, name) => { if (name) watchTouch(path.join(dir, String(name))); }); }
+  catch (e) { log('watch failed: ' + e.message); return send('watch', { dir: '', error: 'Cannot watch this folder: ' + e.message }); }
+  watcher.on('error', (e) => { log('watch error: ' + e.message); stopWatch(); });
+  watchDir = dir; log('watching ' + dir); send('watch', { dir });
+}
+function watchTouch(f) {
+  if (!watcher || !watchDir) return;
+  const base = path.basename(f), parts = path.relative(watchDir, f).split(path.sep);
+  if (!MEDIA_EXT.has(path.extname(base).slice(1).toLowerCase()) || base.startsWith('~ff-') || base.startsWith('.') || base.endsWith('.ff-undo')) return;
+  if (parts.slice(0, -1).some((d) => { const low = d.toLowerCase(); return d.startsWith('.') || low === 'converted' || low === 'frameforge originals' || low === '@eadir' || low === '#recycle'; })) return;
+  const key = f.toLowerCase();
+  if (reserved.has(key)) return;
+  if (watchSeen.has(key)) return;
+  const dirSnap = watchDir;
+  const entry = { size: -1, mtime: -1, same: 0, tick: null };
+  watchSeen.set(key, entry);
+  entry.tick = setInterval(async () => {
+    const st = watchSeen.get(key); if (!watcher || st !== entry) return clearInterval(entry.tick);
+    let stat; try { stat = fs.statSync(f); } catch { clearInterval(entry.tick); watchSeen.delete(key); return; }
+    if (!stat.isFile()) { clearInterval(entry.tick); watchSeen.delete(key); return; }
+    if (stat.size > 0 && stat.size === st.size && stat.mtimeMs === st.mtime) st.same++; else { st.same = 0; st.size = stat.size; st.mtime = stat.mtimeMs; }
+    if (st.same >= 2) { // unchanged for ~4 s: the copy is finished
+      clearInterval(entry.tick);
+      watchSeen.delete(key);
+      if (reserved.has(key)) return;
+      const prod = produced.get(key);
+      if (prod && prod.size === stat.size && prod.mtime === stat.mtimeMs) return;
+      const prev = watchDone.get(key);
+      if (prev && prev.size === stat.size && prev.mtime === stat.mtimeMs) return;
+      const items = await addPaths([f]);
+      if (!watcher || watchDir !== dirSnap) return;
+      if (items.length && items[0].probe) { watchDone.set(key, { size: stat.size, mtime: stat.mtimeMs }); send('watch-add', items); }
+    }
+  }, 2000);
+}
+
+async function runJob(job, lane) {
+  const item = job.item; let s = activeSettings, auto = null;
+  const byScore = s.mode === 'video' && (s.rateMode === 'vmaf' || (s.rateMode === 'quality' && s.scoreSearch && s.quality !== 'custom'));
+  if (byScore) {
+    auto = await findQuality(job, item, s, lane);
+    if (cancelled || job.cancel) return send('job', { id: job.id, state: 'cancelled' });
+    s = Object.assign({}, s, { rateMode: 'quality' }, auto ? { quality: 'custom', customQ: auto.q, hw: auto.hw } : s.rateMode === 'vmaf' ? { quality: 'high' } : {});
+  }
+  let plan = B.buildPlan(item, s, caps, lane);
+  if (plan.error) return send('job', { id: job.id, state: 'error', msg: plan.error });
+  if (B.alreadyConverted(activeSettings, item, plan)) {
+    log(`#${job.id} already converted by FrameForge; left as it is`);
+    return send('job', { id: job.id, state: 'done', pct: 100, label: '–', outPath: item.path, outSize: item.probe.size, seconds: 0, notes: plan.notes, fellBack: [], kept: 'already converted by FrameForge' });
+  }
+  const smartSkip = B.canSmartSkip(activeSettings, item, plan);
+  // Smart size: the samples already show the video would not get smaller at this quality, so skip the full encode
+  const srcVideoBytes = plan.srcKbps ? plan.srcKbps * 125 * plan.duration : 0;
+  const sampleGoal = auto && (auto.metric === 'vmaf' ? auto.want - 0.7 : 1 - (100 - auto.want) * 0.004 - 0.002);
+  if (smartSkip && auto && auto.estBytes && srcVideoBytes > 0 && (auto.estBytes > srcVideoBytes || (auto.score < sampleGoal && auto.estBytes >= srcVideoBytes * 0.92))) {
+    log(`#${job.id} already efficient by samples: about ${auto.estBytes} video bytes at Q ${auto.q} vs ${Math.round(srcVideoBytes)} in the source`);
+    return send('job', { id: job.id, state: 'done', pct: 100, label: 'Samples only', outPath: item.path, outSize: item.probe.size, seconds: 0,
+      notes: plan.notes, fellBack: [], kept: 'already efficient, a smaller file would lose visible quality', auto });
+  }
+  // The goal is out of reach even at the best setting tried: do not produce a file that is known to be poor
+  // when shrinking in place or explicitly targeting a VMAF score (still convert compatibility/resize/trim jobs at the best Q found).
+  if ((smartSkip || activeSettings.rateMode === 'vmaf') && auto && !auto.reached) {
+    log(`#${job.id} quality goal out of reach: best ${auto.metric} ${auto.score} at Q ${auto.q}; file left as it is`);
+    return send('job', { id: job.id, state: 'done', pct: 100, label: 'Samples only', outPath: item.path, outSize: item.probe.size, seconds: 0,
+      notes: plan.notes, fellBack: [], kept: `cannot reach the quality goal (best ${auto.metric === 'vmaf' ? 'VMAF ' + auto.score.toFixed(1) : 'SSIM ' + auto.score.toFixed(3)} on samples)`, auto });
+  }
+  if (auto && !auto.reached) {
+    plan.notes.push(`Could not reach the quality goal on samples (best ${auto.metric === 'vmaf' ? 'VMAF ' + auto.score.toFixed(1) : 'SSIM ' + auto.score.toFixed(3)} at Q ${auto.q}); converted using that best setting.`);
+  }
+  if (byScore && !auto) plan.notes.push('The quality score could not be measured for this file; used the fixed quality setting instead.');
+  const finalOut = outputPath(item, s, plan.ext);
+  reserved.add(finalOut.toLowerCase());
+  const tmpOut = path.join(path.dirname(finalOut), `~ff-${process.pid}-${job.id}.${plan.ext}`);
+  const t0 = Date.now(); let lastErr = '', fellBack = [];
+  const attempts = auto && auto.label
+    ? [...plan.attempts.filter((a) => a.label === auto.label), ...plan.attempts.filter((a) => a.label !== auto.label)]
+    : plan.attempts;
+  try {
+    fs.mkdirSync(path.dirname(finalOut), { recursive: true });
+    for (const attempt of attempts) {
+      if (cancelled || job.cancel) break;
+      const ps = pathStats[attempt.label] || (pathStats[attempt.label] = { ok: 0, fail: 0 });
+      if (attempt !== attempts[attempts.length - 1] && !ps.ok && ps.fail >= 2) { fellBack.push(attempt.label); continue; } // failed twice, never worked: stop retrying it
+      send('job', { id: job.id, state: 'running', pct: 0, label: attempt.label });
+      const r = await runAttempt(job, attempt, tmpOut, plan.duration);
+      if (cancelled || job.cancel) break;
+      let size = 0; try { size = fs.statSync(tmpOut).size; } catch {}
+      if (r.ok && size > 0) {
+        ps.ok++;
+        const seconds = (Date.now() - t0) / 1000;
+        let quality = null, placed = finalOut, kept = null, placeNote = null;
+        // Smart size: a result that saves less than 10% is not worth a generation of quality loss
+        if (smartSkip && item.probe.size && size > item.probe.size * 0.9) {
+          try { fs.unlinkSync(tmpOut); } catch {}
+          log(`#${job.id} already efficient: ${size} vs ${item.probe.size}; original left as it is`);
+          return send('job', { id: job.id, state: 'done', pct: 100, label: attempt.label, outPath: item.path, outSize: item.probe.size, seconds,
+            notes: plan.notes, fellBack, kept: 'already efficient, a smaller file would lose visible quality', auto });
+        }
+        if (s.measure && s.mode === 'video' && plan.comparable) quality = await measure(job, item, plan, tmpOut);
+        if (cancelled || job.cancel) break;
+        if (isReplace(s)) {
+          const res = await replaceOriginal(item, s, plan, tmpOut, finalOut, size);
+          if (res.kept) { kept = res.kept; placed = item.path; } else placed = res.out;
+          if (res.note) placeNote = res.note;
+        } else await moveFile(tmpOut, finalOut);
+        try { const pst = fs.statSync(placed); produced.set(placed.toLowerCase(), { size: pst.size, mtime: pst.mtimeMs }); } catch {}
+        log(`#${job.id} done with "${attempt.label}" in ${seconds.toFixed(1)}s -> ${placed}${kept ? ' (original kept: ' + kept + ')' : ''}${quality ? ' ' + JSON.stringify(quality) : ''}`);
+        return send('job', { id: job.id, state: 'done', pct: 100, label: attempt.label, outPath: placed, outSize: kept ? item.probe.size : size,
+          seconds, notes: plan.notes, fellBack, quality, kept, placeNote, auto });
+      }
+      ps.fail++;
+      lastErr = r.err || 'ffmpeg wrote no output';
+      fellBack.push(attempt.label);
+      log(`#${job.id} "${attempt.label}" failed: ${lastErr.split(/\r?\n/).slice(-4).join(' | ')}`);
+      try { fs.unlinkSync(tmpOut); } catch {}
+    }
+    try { fs.unlinkSync(tmpOut); } catch {}
+    if (cancelled || job.cancel) return send('job', { id: job.id, state: 'cancelled' });
+    send('job', { id: job.id, state: 'error', msg: lastErr.split(/\r?\n/).filter(Boolean).slice(-3).join('\n') || 'Conversion failed' });
+  } catch (e) {
+    try { fs.unlinkSync(tmpOut); } catch {}
+    log(`#${job.id} error: ${e.message}`);
+    send('job', { id: job.id, state: 'error', msg: e.message });
+  } finally { reserved.delete(finalOut.toLowerCase()); }
+}
+
+async function startQueue(items, s, auto) {
+  if (busy || queue.length || running.size) return false;
+  busy = true;
+  activeSettings = Object.assign({}, B.DEFAULTS, s);
+  cancelled = false;
+  replaceBatchReset = activeSettings.outMode === 'replace' && activeSettings.mode !== 'audio' && !auto;
+  try {
+    if (capsPromise) await capsPromise;
+    queue = items.map((item) => ({ id: item.id, item }));
+    for (const j of queue) send('job', { id: j.id, state: 'queued' });
+    if (blocker == null) blocker = powerSaveBlocker.start('prevent-app-suspension');
+    const workers = Math.max(1, Math.min(4, Number(activeSettings.jobs) || 1));
+    activeWorkers = workers;
+    const t0 = Date.now();
+    await Promise.all(Array.from({ length: workers }, async (_x, lane) => {
+      while (queue.length && !cancelled) { const job = queue.shift(); await runJob(job, lane); }
+    }));
+    for (const j of queue) send('job', { id: j.id, state: 'cancelled' });
+    queue = [];
+    if (blocker != null) { powerSaveBlocker.stop(blocker); blocker = null; }
+    send('queue-done', { seconds: (Date.now() - t0) / 1000, cancelled });
+    return true;
+  } finally {
+    busy = false;
+    activeWorkers = 1;
+    if (blocker != null) { powerSaveBlocker.stop(blocker); blocker = null; }
+  }
+}
+function cancelAll() {
+  cancelled = true;
+  for (const child of running) { try { child.kill(); } catch {} }
+}
+
+// ---------- IPC ----------
+function previewFor(item, s) {
+  if (!item || !item.probe) return { error: 'Add a file to see the command.' };
+  const plan = B.buildPlan(item, Object.assign({}, B.DEFAULTS, s), caps);
+  if (plan.error) return plan;
+  const out = outputPath(item, Object.assign({}, B.DEFAULTS, s), plan.ext);
+  return { out, notes: plan.notes, duration: plan.duration,
+    attempts: plan.attempts.map((a) => ({ label: a.label, cmd: B.commandLine('ffmpeg', [...a.args.filter((x, i, arr) => !(['-progress', '-stats_period'].includes(x) || ['-progress', '-stats_period'].includes(arr[i - 1]) || x === '-nostats')), out]) })) };
+}
+
+function wireIpc() {
+  ipcMain.handle('init', async () => {
+    // never make the window wait for ffmpeg: on a fresh unzip the virus scanner can hold ffmpeg.exe for many seconds
+    if (!ffVersionPromise) {
+      ffVersionPromise = run(FFMPEG, ['-hide_banner', '-version'], 60000).then((v) => {
+        ffVersionLine = v.ok ? v.stdout.split(/\r?\n/)[0] || '' : '';
+        send('ff-version', { line: ffVersionLine.replace(/ Copyright.*/, ''), ok: v.ok });
+        if (v.ok && settings.current.ffCheck !== false && !process.env.FRAMEFORGE_SELFTEST && Date.now() - (settings.lastFfCheck || 0) > 20 * 3600 * 1000) { settings.lastFfCheck = Date.now(); saveSettings(); setTimeout(checkFfmpegUpdate, 3000); }
+      });
+    }
+    loadUndo();
+    return { undo: undoLog.entries.length, settings, caps, version: APP_VERSION, ffmpeg: ffVersionLine ? ffVersionLine.replace(/ Copyright.*/, '') : null, defaults: B.DEFAULTS, ffmpegPath: FFMPEG };
+  });
+  ipcMain.handle('add-paths', (_e, paths) => addPaths(paths));
+  ipcMain.handle('pick-files', async () => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Video and audio', extensions: [...MEDIA_EXT] }, { name: 'All files', extensions: ['*'] }] });
+    return r.canceled ? [] : addPaths(r.filePaths);
+  });
+  ipcMain.handle('pick-folder', async () => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
+    return r.canceled ? [] : addPaths(r.filePaths);
+  });
+  ipcMain.handle('pick-outdir', async () => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'] });
+    return r.canceled ? null : r.filePaths[0];
+  });
+  ipcMain.handle('preview', (_e, item, s) => previewFor(item, s));
+  ipcMain.handle('undo', () => undoReplace());
+  ipcMain.handle('ff-check', async () => { const r = await checkFfmpegUpdate(); return r; });
+  ipcMain.handle('ff-page', () => { shell.openExternal(FF_PAGE); shell.openPath(fs.existsSync(ffDir()) ? ffDir() : path.dirname(FFMPEG)); });
+  ipcMain.handle('watch', async (_e, on, s) => {
+    if (!on) { stopWatch(); return { dir: '' }; }
+    const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'], title: 'Folder to watch', defaultPath: (s && s.watchDir) || undefined });
+    if (r.canceled) return { dir: watchDir };
+    const replaceMode = !!(s && s.outMode === 'replace' && s.mode !== 'audio');
+    if (replaceMode) {
+      const c = dialog.showMessageBoxSync(win, { type: 'warning', buttons: ['Cancel', 'Watch and overwrite'], defaultId: 0, cancelId: 0,
+        message: 'Watch this folder and overwrite originals?', detail: 'Every new video in ' + r.filePaths[0] + ' will be converted and overwritten without asking again while "Save to" stays on Overwrite originals.' });
+      if (c !== 1) return { dir: watchDir };
+    }
+    startWatch(r.filePaths[0]); watchReplaceOk = replaceMode; return { dir: watchDir };
+  });
+  ipcMain.handle('start', (_e, items, s, auto) => {
+    if (busy || queue.length || running.size) return false;
+    if (s && s.outMode === 'replace' && s.mode !== 'audio' && !process.env.FRAMEFORGE_SELFTEST && !(auto && watchReplaceOk && watcher)) {
+      const c = dialog.showMessageBoxSync(win, { type: 'warning', buttons: ['Cancel', 'Overwrite originals'], defaultId: 0, cancelId: 0,
+        message: `Overwrite ${items.length} original file${items.length === 1 ? '' : 's'}?`,
+        detail: 'Each result takes the place of its original. Originals go to the Recycle Bin (or a "FrameForge originals" folder on drives without one). An original is kept when the result is not smaller or fails the check.' });
+      if (c !== 1) return false;
+      if (auto && watcher) watchReplaceOk = true;
+    }
+    startQueue(items, s, auto === true); return true;
+  });
+  ipcMain.handle('cancel', () => cancelAll());
+  ipcMain.handle('save-settings', (_e, s) => { settings = Object.assign({ lastFfCheck: settings.lastFfCheck, hwCache: settings.hwCache }, s); saveSettings(); });
+  ipcMain.handle('detect', () => { for (const k of Object.keys(pathStats)) delete pathStats[k]; capsPromise = detectHardware(true); return capsPromise; });
+  ipcMain.handle('reveal', (_e, p) => { if (p && fs.existsSync(p)) shell.showItemInFolder(p); });
+  ipcMain.handle('open-log', () => shell.openPath(logFile()));
+  ipcMain.handle('open-ffdir', () => shell.openPath(fs.existsSync(ffDir()) ? ffDir() : path.dirname(FFMPEG)));
+}
+
+function createWindow() {
+  win = new BrowserWindow({ width: 1280, height: 820, minWidth: 1000, minHeight: 640, backgroundColor: '#14161a', show: false,
+    autoHideMenuBar: true, title: 'FrameForge', icon: path.join(__dirname, 'icon.png'),
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false } });
+  win.setMenuBarVisibility(false);
+  win.loadFile(path.join(__dirname, 'index.html'));
+  win.once('ready-to-show', () => win.show());
+  win.on('close', (e) => {
+    if (!busy && !running.size) return;
+    const c = dialog.showMessageBoxSync(win, { type: 'question', buttons: ['Keep converting', 'Stop and close'], defaultId: 0, cancelId: 0,
+      message: 'A conversion is still running.' });
+    if (c === 0) e.preventDefault(); else cancelAll();
+  });
+  win.webContents.on('will-navigate', (e) => e.preventDefault());
+}
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  app.whenReady().then(() => {
+    FFMPEG = findBin('ffmpeg'); FFPROBE = findBin('ffprobe');
+    loadSettings(); wireIpc(); createWindow();
+    log(`start ${APP_VERSION} ffmpeg=${FFMPEG}`);
+    capsPromise = detectHardware();
+    if (process.env.FRAMEFORGE_WATCH) setTimeout(() => startWatch(process.env.FRAMEFORGE_WATCH), 1500); // tests only
+    if (process.env.FRAMEFORGE_SELFTEST) require('./selftest')(win, app);
+  });
+  app.on('window-all-closed', () => { cancelAll(); stopWatch(); app.quit(); });
+}

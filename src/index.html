@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'">
+<title>FrameForge</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body class="basic">
+<header>
+  <div class="brand"><span class="mark"></span><b>FrameForge</b><span id="ver" class="dim"></span></div>
+  <div class="seg" id="uiMode" role="group" aria-label="Mode"><button data-ui="basic">Basic</button><button data-ui="adv">Advanced</button></div>
+  <div id="chips" title="Click to test the hardware again"></div>
+</header>
+
+<main>
+  <section id="left">
+    <div class="bar">
+      <button id="addFiles">Add files</button>
+      <button id="addFolder">Add folder</button>
+      <button id="watchBtn" title="Convert every new video that appears in a folder, while FrameForge is open">Watch folder: off</button>
+      <span class="grow"></span>
+      <button id="undoBtn" hidden title="Put the originals of the last overwrite batch back">Undo overwrite</button>
+      <button id="clearDone" class="ghost">Clear finished</button>
+      <button id="clearAll" class="ghost">Clear all</button>
+    </div>
+    <div class="thead item"><div>File</div><div class="src">Source</div><div class="tgt">Target</div><div class="enc">Encoder</div><div>Progress</div><div class="res">Result</div><div></div></div>
+    <div id="list"></div>
+    <div id="empty">
+      <div class="big">Drop videos or folders here</div>
+      <div class="dim">or use Add files. Originals are never changed or overwritten.</div>
+    </div>
+  </section>
+
+  <section id="basic">
+    <div class="cap">What do you want?</div>
+    <div id="tiles">
+      <button data-tile="0"><b>Make it smaller</b><span>HEVC in MP4. Same picture, much smaller file.</span></button>
+      <button data-tile="1"><b>Plays everywhere</b><span>H.264 in MP4. For old TVs, browsers and sharing.</span></button>
+      <button data-tile="2"><b>Just change the container</b><span>No re-encode. Instant, no quality loss.</span></button>
+      <button data-tile="3"><b>Audio only</b><span>Pull out the sound.</span></button>
+    </div>
+    <div id="basicRow">
+      <label data-b="video">Quality<select data-bk="quality"><option value="veryhigh">Very high</option><option value="high">High</option><option value="medium">Medium</option><option value="small">Small file</option></select></label>
+      <label data-b="video">Resolution<select data-bk="resolution"><option value="source">Same as source</option><option value="2160">4K</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option></select></label>
+      <label data-b="remux">To<select data-bk="remuxContainer"><option value="mp4">MP4</option><option value="mkv">MKV</option><option value="mov">MOV</option></select></label>
+      <label data-b="audio">Format<select data-bk="audioFormat"><option value="mp3">MP3</option><option value="m4a">M4A</option><option value="flac">FLAC</option><option value="wav">WAV</option></select></label>
+      <label class="check bq" title="Compares each result with its original after converting. Takes extra time."><input type="checkbox" data-bc="measure"> Show quality score</label>
+      <label class="check bq" title="Slower. Tests short samples first and picks the setting that reaches the quality goal for each file. Off = one fast pass."><input type="checkbox" data-bc="scoreSearch"> Match quality by testing samples (slower)</label>
+      <label class="check" id="basicReplaceL" title="Each converted file takes the place of its original. Originals go to the Recycle Bin, and Undo overwrite brings them back. Files that do not get smaller are kept as they are."><input type="checkbox" id="basicReplace"> Overwrite the original files</label>
+      <div id="basicNow" class="dim"></div>
+    </div>
+  </section>
+
+  <aside id="panel">
+    <div class="pcol pa">
+      <label class="row">Preset<select id="preset"></select></label>
+      <div class="presetBtns"><button id="savePreset" class="ghost small">Save as preset</button><button id="delPreset" class="ghost small">Delete</button></div>
+      <div class="tabs" id="tabs"><button data-mode="video">Convert</button><button data-mode="remux">Remux</button><button data-mode="audio">Audio only</button></div>
+    </div>
+    <div class="pcol pb">
+<div class="mode" data-show="video">
+      <div class="grid2">
+        <label>Format<select data-k="container"><option value="mp4">MP4</option><option value="mkv">MKV</option><option value="mov">MOV</option><option value="webm">WebM</option></select></label>
+        <label>Codec<select data-k="vcodec"><option value="h264">H.264</option><option value="hevc">HEVC (H.265)</option><option value="av1">AV1</option></select></label>
+        <label>Encoder<select data-k="hw"><option value="auto">Auto (fastest available)</option><option value="nvenc">NVIDIA (NVENC)</option><option value="qsv">Intel (Quick Sync)</option><option value="amf">AMD (AMF)</option><option value="cpu">CPU only</option></select></label>
+        <label>Speed<select data-k="speed"><option value="fast">Fast</option><option value="balanced">Balanced</option><option value="best">Best compression</option></select></label>
+      </div>
+      <div class="grid2">
+        <label>Size control<select data-k="rateMode"><option value="quality">By quality</option><option value="vmaf">Target quality score</option><option value="size">Target file size</option><option value="bitrate">Fixed bitrate</option></select></label>
+        <label data-if="rateMode=quality">Quality<select data-k="quality"><option value="veryhigh">Very high</option><option value="high">High</option><option value="medium">Medium</option><option value="small">Small file</option><option value="custom">Custom value</option></select></label>
+        <label data-if="rateMode=vmaf" title="FrameForge encodes short samples and picks the setting that reaches this score. 93 is hard to tell from the original; 95+ is very safe; 90 is smaller.">VMAF target<input type="number" min="70" max="99" data-k="targetVmaf"></label>
+        <label data-if="rateMode=size">Size (MB)<input type="number" min="1" data-k="targetMB"></label>
+        <label data-if="rateMode=bitrate">Video kbps<input type="number" min="100" data-k="bitrateK"></label>
+        <label data-if="rateMode=quality,quality=custom">CQ / CRF value<input type="number" min="0" max="63" data-k="customQ"></label>
+      </div>
+      <div class="grid2">
+        <label>Resolution<select data-k="resolution"><option value="source">Same as source</option><option value="2160">4K (2160p)</option><option value="1440">1440p</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option></select></label>
+        <label>Frame rate<select data-k="fps"><option value="source">Same as source</option><option value="60">60</option><option value="50">50</option><option value="30">30</option><option value="25">25</option><option value="24">24</option></select></label>
+        <label>Audio<select data-k="audioMode"><option value="auto">Keep if possible</option><option value="aac">Convert to AAC</option><option value="none">Remove</option></select></label>
+        <label>Audio kbps<select data-k="audioBitrate"><option>96</option><option>128</option><option>160</option><option>192</option><option>256</option><option>320</option></select></label>
+        <label>Audio tracks<select data-k="audioTracks"><option value="all">All</option><option value="first">First only</option></select></label>
+        <label>Subtitles<select data-k="subsMode"><option value="keep">Keep</option><option value="none">Remove</option></select></label>
+      </div>
+      <div class="grid2">
+          <label>10-bit sources<select data-k="tenBit"><option value="keep">Keep 10-bit (HEVC/AV1)</option><option value="8bit">Convert to 8-bit</option></select></label>
+          <label>Interlaced sources<select data-k="deinterlace"><option value="auto">Deinterlace</option><option value="off">Leave as is</option></select></label>
+          <label class="check"><input type="checkbox" data-k="hwDecode"> Decode on the GPU too</label>
+          <label class="check" title="A result that saves less than 10% is thrown away and the file is reported as already efficient."><input type="checkbox" data-k="smart"> Skip files that do not shrink</label>
+          <label class="check" title="Slower. Quality levels become score goals (Very high 96, High 94, Medium 91, Small 87 VMAF): before each file, short samples are encoded and measured to find the setting that reaches the goal. Off = one fast pass at a fixed quality setting."><input type="checkbox" data-k="scoreSearch"> Match quality by testing samples (slower)</label>
+          <label class="check" title="Compares each result with its original after converting. Takes extra time."><input type="checkbox" data-k="measure"> Show quality score</label>
+      </div>
+    </div>
+
+    <div class="mode" data-show="remux">
+      <p class="hint">Changes the container without re-encoding: instant, no quality loss.</p>
+      <label class="row">To<select data-k="remuxContainer"><option value="mp4">MP4</option><option value="mkv">MKV</option><option value="mov">MOV</option></select></label>
+    </div>
+
+    <div class="mode" data-show="audio">
+      <div class="grid2">
+        <label>Format<select data-k="audioFormat"><option value="mp3">MP3</option><option value="m4a">M4A (AAC)</option><option value="opus">Opus</option><option value="flac">FLAC</option><option value="wav">WAV</option><option value="copy">Original (no re-encode)</option></select></label>
+        <label>kbps<select data-k="audioOnlyBitrate"><option>128</option><option>160</option><option>192</option><option>256</option><option>320</option></select></label>
+      </div>
+    </div>
+
+        </div>
+    <div class="pcol pc">
+      <div class="grid2">
+        <label>Save to<select data-k="outMode"><option value="subfolder">"converted" folder</option><option value="same">Same folder</option><option value="custom">Chosen folder</option><option value="replace">Overwrite originals</option></select></label>
+        <label class="check" data-if="outMode=replace" title="On: clip.mov is replaced by a new clip.mov, clip.mkv by clip.mkv. Off: every result takes the Format chosen above, so clip.mov becomes clip.mp4."><input type="checkbox" data-k="sameFormat"> Keep each file's format</label>
+        <label>Name suffix<input type="text" data-k="suffix" placeholder="none" maxlength="40"></label>
+        <label title="Convert several files at the same time on the same GPU (does not split across GPUs)">Files at once<select data-k="jobs"><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
+      </div>
+      <div class="row pick" data-if="outMode=custom"><input type="text" data-k="outDir" placeholder="Choose a folder" readonly><button id="pickOut" class="small">Browse</button></div>
+    </div>
+    <details id="adv">
+      <summary>Command and ffmpeg</summary>
+      <label class="row">Extra ffmpeg arguments<input type="text" data-k="extraArgs" placeholder='e.g. -metadata title="Trip"' spellcheck="false"></label>
+      <pre id="cmd"></pre>
+      <div class="cmdBtns"><button id="copyCmd" class="ghost small">Copy command</button><button id="openLog" class="ghost small">Open log</button><button id="openFf" class="ghost small">Open ffmpeg folder</button><button id="ffCheck" class="ghost small">Check for newer ffmpeg</button><span id="ffInfo" class="dim"></span></div>
+    </details>
+    <div id="notes"></div>
+  </aside>
+</main>
+
+<footer>
+  <div id="summary" class="dim"></div>
+  <div class="total"><div id="totalBar"></div></div>
+  <button id="go" class="primary">Start</button>
+</footer>
+<div id="drop">Drop to add</div>
+<script src="renderer.js"></script>
+</body>
+</html>

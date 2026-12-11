@@ -1,0 +1,62 @@
+# FrameForge
+
+A daily-use FFmpeg front end for Windows with NVIDIA (NVENC/CUDA) and Intel (Quick Sync) hardware acceleration.
+
+![Basic mode](docs/basic.png)
+
+## What it does
+
+- **Basic and Advanced modes.** Basic: drop files, pick one of four goals, press Start. Advanced: a queue table with every setting, presets, the exact ffmpeg command lines and extra arguments.
+- **Convert** to H.264, HEVC or AV1 in MP4, MKV, MOV or WebM; **remux** without re-encoding; **extract audio** (MP3, M4A, Opus, FLAC, WAV).
+- **Hardware first, with fallback.** At startup each graphics encoder is test-encoded. Each file tries NVIDIA, then Intel, then AMD, then the CPU, and moves on automatically when a step fails.
+- **Quality score.** Optionally measures each result against its source (VMAF, or SSIM when the ffmpeg build has no VMAF). "Match quality by testing samples" finds the encoder setting that reaches a target score for each file.
+- **Skips files that do not shrink,** and never converts its own output a second time with the same codec.
+- **Overwrite originals safely.** Results are verified, originals go to the Recycle Bin (or a `FrameForge originals` folder on drives without one), and **Undo overwrite** brings them back.
+- **Watch folder,** trim, target file size, fixed bitrate, 10-bit and HDR transfer kept for HEVC/AV1, deinterlacing, phone metadata (location, camera, dates) kept.
+- **Replaceable ffmpeg.** FrameForge reads what the ffmpeg build in its `ffmpeg` folder can do and adapts.
+
+![Advanced mode](docs/advanced.png)
+
+## Run from source
+
+Requires Node.js 20+ and `ffmpeg` / `ffprobe` (on `PATH`, or point `FRAMEFORGE_BIN` at a folder containing them).
+
+```sh
+npm install
+npm start
+```
+
+## Tests
+
+```sh
+sh tests/make-samples.sh          # generates small test videos into tests/samples
+npm test                          # builder, probe and real CPU conversions
+python3 tests/overwrite_e2e.py    # overwrite / undo / watch scenarios in real Electron (Linux, needs xvfb)
+LIBRARY=/path/to/videos python3 tests/library_e2e.py   # overwrite + undo over a copy of your own folder
+```
+
+The end-to-end scripts drive the real window through `src/selftest.js` (`FRAMEFORGE_SELFTEST=<config.json>`).
+
+## Packaging for Windows
+
+FrameForge is a plain Electron app with no bundler:
+
+1. Unzip `electron-v45.x-win32-x64.zip`, rename `electron.exe` to `FrameForge.exe`, remove `resources/default_app.asar`.
+2. Copy `src/` and `package.json` to `resources/app/`.
+3. Put a Windows `ffmpeg.exe` and `ffprobe.exe` in a top-level `ffmpeg/` folder.
+4. `node setres.mjs FrameForge.exe build-icon.ico 1.0.0` sets the icon and version.
+
+## Layout
+
+| File | Role |
+|---|---|
+| `src/builder.js` | Pure function: probed file + settings + detected hardware → ffmpeg command lines |
+| `src/main.js` | Runs jobs, hardware detection, quality search, overwrite/undo, watch folder |
+| `src/renderer.js`, `index.html`, `styles.css` | The window |
+| `src/probe.js`, `src/recycle.js` | ffprobe parsing; Windows Recycle Bin lookup for Undo |
+
+## Status
+
+Version 1.0.0. Developed and tested on one Windows laptop (NVIDIA + Intel) and in CI-style Linux runs with CPU encoders. AMD support is untested.
+
+FFmpeg is not included in this repository. Builds that bundle FFmpeg must follow FFmpeg's licence (GPL for the common Windows builds).
