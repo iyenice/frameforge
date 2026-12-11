@@ -119,7 +119,7 @@
       <label class="row">Extra ffmpeg arguments<input type="text" data-k="extraArgs" placeholder='e.g. -metadata title="Trip"' spellcheck="false"></label>
       <pre id="cmd"></pre>
       <div class="cmdBtns"><button id="copyCmd" class="ghost small">Copy command</button><button id="openLog" class="ghost small">Open log</button><button id="openFf" class="ghost small">Open ffmpeg folder</button><button id="ffCheck" class="ghost small">Check for newer ffmpeg</button><button id="ffUpgrade" class="ghost small" title="Download, verify SHA-256, and install the latest release of ffmpeg">Upgrade ffmpeg</button><span id="ffInfo" class="dim"></span></div>
-      <div class="ffOpt"><label class="check ffAuto" title="Off by default. When enabled, FrameForge automatically downloads, SHA-256 verifies, and installs newer ffmpeg releases in the background when idle."><input type="checkbox" data-k="ffAutoUpdate"> Automatically download and install ffmpeg updates</label></div>
+      <div class="ffOpt"><label class="ffVar" title="Full: every encoder and filter, including SVT-AV1 (about 260 MB download). Essentials: the common ones only (about 115 MB). Applies the next time ffmpeg is downloaded or updated.">ffmpeg build<select data-k="ffVariant"><option value="full">Full (all encoders)</option><option value="essentials">Essentials (smaller)</option></select></label><label class="check ffAuto" title="Off by default. When enabled, FrameForge automatically downloads, SHA-256 verifies, and installs newer ffmpeg releases in the background when idle."><input type="checkbox" data-k="ffAutoUpdate"> Automatically download and install ffmpeg updates</label></div>
     </details>
     <div id="notes"></div>
   </aside>

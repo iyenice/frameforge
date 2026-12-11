@@ -146,8 +146,8 @@ function renderChips() {
     u.dataset.upd = 'upgrade';
     box.append(u);
   } else if (S.ffUpdate && S.ffUpdate.newer) {
-    const u = el('span', 'chip wait upd', `Update to ffmpeg ${S.ffUpdate.latest}`);
-    u.title = `You have ${S.ffUpdate.current}. Click to download and install ffmpeg ${S.ffUpdate.latest} automatically.`;
+    const u = el('span', 'chip wait upd', S.ffUpdate.switchToFull ? `Get full ffmpeg ${S.ffUpdate.latest}` : `Update to ffmpeg ${S.ffUpdate.latest}`);
+    u.title = S.ffUpdate.switchToFull ? `You have the smaller "essentials" build. Click to download and install the full build of ffmpeg ${S.ffUpdate.latest} (about 260 MB), which has every encoder.` : `You have ${S.ffUpdate.current}. Click to download and install ffmpeg ${S.ffUpdate.latest} automatically.`;
     u.dataset.upd = 'upgrade';
     box.append(u);
   }
@@ -510,4 +510,4 @@ window.addEventListener('unhandledrejection', (e) => fatal(e.reason));
 })();
 
 // used by the built-in self test
-window.__test = { S, addPaths: async (p) => addItems(await FF.addPaths(p)), start, set: (o) => { Object.assign(S.settings, o); writeForm(); settingsChanged(); } };
+window.__test = { S, showFfUpdate: (u) => { S.ffUpdate = u; renderChips(); }, addPaths: async (p) => addItems(await FF.addPaths(p)), start, set: (o) => { Object.assign(S.settings, o); writeForm(); settingsChanged(); } };

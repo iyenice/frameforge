@@ -40,7 +40,7 @@ const DEFAULTS = {
   speed: 'balanced', resolution: 'source', fps: 'source', deinterlace: 'auto', tenBit: 'keep', hwDecode: true,
   audioMode: 'auto', audioBitrate: 160, audioTracks: 'all', subsMode: 'keep',
   remuxContainer: 'mp4', audioFormat: 'mp3', audioOnlyBitrate: 192,
-  outMode: 'subfolder', outDir: '', suffix: '', jobs: 1, extraArgs: '', ui: 'basic', measure: false, smart: true, scoreSearch: false, sameFormat: false, targetVmaf: 93, watchDir: '', watchOn: false, ffCheck: true, ffAutoUpdate: false,
+  outMode: 'subfolder', outDir: '', suffix: '', jobs: 1, extraArgs: '', ui: 'basic', measure: false, smart: true, scoreSearch: false, ffVariant: 'full', sameFormat: false, targetVmaf: 93, watchDir: '', watchOn: false, ffCheck: true, ffAutoUpdate: false,
 };
 
 function parseTime(t) {

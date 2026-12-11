@@ -310,6 +310,26 @@ const ta = async (name, fn) => { try { await fn(); pass++; console.log('  ok  ' 
   const http = require('http');
   const crypto = require('crypto');
   console.log('ffmpeg updater');
+  t('ffmpeg build variant: full by default, read from the version line', () => {
+    assert.strictEqual(B.DEFAULTS.ffVariant, 'full');
+    assert.strictEqual(U.buildVariant('ffmpeg version 9.1-full_build-www.gyan.dev Copyright'), 'full');
+    assert.strictEqual(U.buildVariant('ffmpeg version 9.0.2-essentials_build-www.gyan.dev'), 'essentials');
+    assert.strictEqual(U.buildVariant('ffmpeg version n8.0-12-gabc BtbN'), null);
+  });
+  await ta('full variant resolves the static full_build.zip on GitHub with its digest, never the shared or essentials one', async () => {
+    const seen = [];
+    const assets = ['ffmpeg-9.1-essentials_build.7z', 'ffmpeg-9.1-essentials_build.zip', 'ffmpeg-9.1-full_build-shared.7z', 'ffmpeg-9.1-full_build-shared.zip', 'ffmpeg-9.1-full_build.7z', 'ffmpeg-9.1-full_build.zip']
+      .map((n) => ({ name: n, size: 1000, browser_download_url: 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/' + n, digest: 'sha256:' + (n.endsWith('full_build.zip') ? 'ab' : 'cd').repeat(32) }));
+    const fetchFn = async (url) => { seen.push(url); return { ok: true, status: 200, json: async () => ({ tag_name: '9.1', assets }), text: async () => '' }; };
+    const rel = await U.fetchLatestRelease({ fetchFn, env: {}, variant: 'full' });
+    assert.strictEqual(rel.latest, '9.1'); assert(rel.zipUrl.endsWith('/ffmpeg-9.1-full_build.zip'), rel.zipUrl);
+    assert.strictEqual(rel.sha256, 'ab'.repeat(32)); assert.strictEqual(rel.variant, 'full'); assert.strictEqual(rel.source, 'github');
+    assert(seen.every((u) => u.startsWith('https://api.github.com/')), 'full variant asks GitHub only: ' + seen.join(','));
+  });
+  await ta('full variant fails with a clear message when GitHub is down or has no full zip (no silent switch to essentials)', async () => {
+    await assert.rejects(U.fetchLatestRelease({ fetchFn: async () => ({ ok: false, status: 503, json: async () => ({}), text: async () => '' }), env: {}, variant: 'full' }), /GitHub.*503/);
+    await assert.rejects(U.fetchLatestRelease({ fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ tag_name: '9.1', assets: [{ name: 'ffmpeg-9.1-essentials_build.zip', browser_download_url: 'x' }] }), text: async () => '' }), env: {}, variant: 'full' }), /no full_build\.zip/);
+  });
   t('updater helpers: parseVersion, newer, parseSha256, DEFAULTS.ffAutoUpdate', () => {
     assert.strictEqual(B.DEFAULTS.ffAutoUpdate, false, 'auto-update is opt-in (off by default)');
     assert.strictEqual(U.parseVersion('ffmpeg version 9.0.2-essentials_build-www.gyan.dev'), '9.0.2');

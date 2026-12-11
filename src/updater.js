@@ -99,11 +99,35 @@ async function fetchWithTimeout(fetchFn, url, opts, timeoutMs) {
   }
 }
 
-async function fetchLatestRelease({ fetchFn = global.fetch, env = process.env, signal } = {}) {
+// Which gyan.dev build a version line comes from: "9.1-full_build-www.gyan.dev" -> 'full'.
+function buildVariant(line) {
+  const m = /ffmpeg version \S*?(full|essentials)_build/i.exec(String(line || ''));
+  return m ? m[1].toLowerCase() : null;
+}
+
+// The full build (every encoder, e.g. SVT-AV1) is published as a .zip only on the GyanD GitHub releases;
+// gyan.dev itself offers it as .7z, which Windows cannot unpack without extra tools.
+async function fetchFullRelease({ fetchFn = global.fetch, signal } = {}) {
+  let gh;
+  try { gh = await fetchWithTimeout(fetchFn, DEFAULT_GH_API, { signal, headers: { Accept: 'application/vnd.github+json' } }, 15000); }
+  catch (e) { throw new Error('Could not reach GitHub to find the full ffmpeg build (' + e.message + ').'); }
+  if (!gh.ok) throw new Error('Could not reach GitHub to find the full ffmpeg build (HTTP ' + gh.status + ').');
+  const j = await gh.json();
+  const latest = String(j.tag_name || '').replace(/^v/i, '').trim();
+  if (!/^\d+(\.\d+)+$/.test(latest)) throw new Error('Unexpected release name on GitHub: ' + String(j.tag_name).slice(0, 40));
+  const asset = (j.assets || []).find((a) => /^ffmpeg-[\d.]+-full_build\.zip$/i.test(a.name || ''));
+  if (!asset || !asset.browser_download_url) throw new Error('The latest GitHub release has no full_build.zip.');
+  const sha256 = parseSha256(asset.digest);
+  const shaAsset = !sha256 ? (j.assets || []).find((a) => (a.name || '').toLowerCase() === asset.name.toLowerCase() + '.sha256') : null;
+  return { latest, zipUrl: asset.browser_download_url, shaUrl: shaAsset && shaAsset.browser_download_url ? shaAsset.browser_download_url : '', sha256, source: 'github', variant: 'full', bytes: asset.size || 0 };
+}
+
+async function fetchLatestRelease({ fetchFn = global.fetch, env = process.env, signal, variant = 'essentials' } = {}) {
   const customVer = env.FRAMEFORGE_FF_VER_URL || '';
   const customZip = env.FRAMEFORGE_FF_URL || '';
   const customSha = env.FRAMEFORGE_FF_SHA_URL || '';
   const isCustom = !!(customVer || customZip || customSha);
+  if (variant === 'full' && !isCustom) return fetchFullRelease({ fetchFn, signal });
 
   const verUrl = customVer || DEFAULT_VER_URL;
   const zipUrl = customZip || DEFAULT_ZIP_URL;
@@ -227,7 +251,7 @@ async function extractBinaries(zipPath, stageDir, { platform = process.platform,
     ].join(' ');
     const r = await new Promise((resolve) => {
       execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
-        timeout: 120000, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
+        timeout: 600000, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
         env: Object.assign({}, process.env, { FF_ZIP: zipPath, FF_STAGE: stageDir }),
       }, (err, stdout, stderr) => resolve({ ok: !err, stdout: String(stdout || ''), stderr: String(stderr || ''), err }));
     });
@@ -410,6 +434,7 @@ async function upgradeFfmpeg({
 
 module.exports = {
   DEFAULT_VER_URL, DEFAULT_ZIP_URL, DEFAULT_SHA_URL, DEFAULT_GH_API,
+  buildVariant, fetchFullRelease,
   parseVersion, newer, parseSha256, pickTargetDir, sha256File,
   fetchLatestRelease, downloadFile, extractBinaries, verifyBinaries, swapBinaries, upgradeFfmpeg,
 };

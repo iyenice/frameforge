@@ -8,7 +8,7 @@ const B = require('./builder');
 const { parseProbe } = require('./probe');
 const U = require('./updater');
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const MEDIA_EXT = new Set(('mp4 m4v mov mkv webm avi wmv flv ts m2ts mts mpg mpeg vob 3gp ogv mxf f4v divx asf dv ' +
   'mp3 m4a aac flac wav ogg opus wma ac3 eac3 dts mka aiff aif').split(' '));
 const isWin = process.platform === 'win32';
@@ -496,14 +496,20 @@ const failedAutoVersions = new Set();
 function ffFetch(url, opts) { return net.fetch(url, opts); }
 function sendUpgrade(p) { lastFfUpgrade = p; send('ff-upgrade', p); }
 
+// 'full' (default) has every encoder; 'essentials' is the smaller build.
+const ffVariant = () => (settings && settings.current.ffVariant === 'essentials' ? 'essentials' : 'full');
+// an essentials build is installed but the full one is wanted: offer the switch even at the same version
+const wantsSwitch = () => ffVariant() === 'full' && U.buildVariant(ffVersionLine) === 'essentials';
+
 async function checkFfmpegUpdate(autoTrigger) {
   if (ffVersionPromise) await ffVersionPromise;
   const cur = U.parseVersion(ffVersionLine);
   if (ffMissing) return { current: null, missing: true, note: 'ffmpeg is not installed yet.' };
   if (!cur) return { current: null, note: 'This ffmpeg is a development build; its version cannot be compared.' };
   try {
-    const rel = await U.fetchLatestRelease({ fetchFn: ffFetch, env: process.env });
-    const out = { current: cur, latest: rel.latest, newer: U.newer(rel.latest, cur), source: rel.source };
+    const rel = await U.fetchLatestRelease({ fetchFn: ffFetch, env: process.env, variant: ffVariant() });
+    const isNewer = U.newer(rel.latest, cur), sw = wantsSwitch() && !U.newer(cur, rel.latest);
+    const out = { current: cur, latest: rel.latest, newer: isNewer || sw, switchToFull: sw && !isNewer, variant: ffVariant(), source: rel.source };
     log('ffmpeg update check: ' + JSON.stringify(out)); send('ff-update', out);
     if (out.newer && autoTrigger && isWin && settings && settings.current.ffAutoUpdate === true && !process.env.FRAMEFORGE_SELFTEST && !failedAutoVersions.has(rel.latest)) {
       if (busy || running.size) {
@@ -538,9 +544,9 @@ async function runFfmpegUpgrade(releaseInfo, isAuto, opts) {
     if (!isInstall && !cur && isAuto && ffVersionLine) {
       return { ok: false, error: 'Development ffmpeg build skipped by auto-update.' };
     }
-    const rel = releaseInfo || await U.fetchLatestRelease({ fetchFn: ffFetch, env: process.env, signal });
+    const rel = releaseInfo || await U.fetchLatestRelease({ fetchFn: ffFetch, env: process.env, signal, variant: ffVariant() });
     targetVersion = rel.latest;
-    if (!isInstall && cur && !U.newer(rel.latest, cur)) {
+    if (!isInstall && cur && !U.newer(rel.latest, cur) && !(wantsSwitch() && !U.newer(cur, rel.latest))) {
       const up = { current: cur, latest: rel.latest, newer: false };
       send('ff-update', up);
       return { ok: true, upToDate: true, current: cur, latest: rel.latest };

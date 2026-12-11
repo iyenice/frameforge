@@ -124,3 +124,5 @@ body.adv .item { grid-template-columns: minmax(0,2.2fr) minmax(0,1.7fr) minmax(0
 /* 1.0: trim boxes keep their size; rows that cannot be used in this mode are dimmed */
 .trim input[type=text] { width: 90px; flex: none; }
 .item.na .tgt, .item.na .enc { color: var(--dim); }
+
+.ffOpt .ffVar { flex-direction: row; align-items: center; gap: 8px; margin-right: 18px; } .ffOpt .ffVar select { width: 190px; }
