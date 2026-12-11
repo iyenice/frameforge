@@ -13,4 +13,7 @@ $F -f lavfi -i testsrc2=s=640x360:r=60:d=3 -f lavfi -i sine=f=440:d=3 -c:v libvp
 $F -i h264_1080.mp4 -c:v libx265 -crf 38 -preset fast -x265-params log-level=error -c:a copy tiny.mp4
 $F -i h264_1080.mp4 -c:v mpeg4 -q:v 3 -c:a mp3 old.avi
 $F -f lavfi -i testsrc2=s=1280x720:r=30:d=20 -f lavfi -i sine=d=20 -c:v libx264 -preset ultrafast -crf 16 -c:a aac long.mp4
+# HDR: HLG (what phones record) and HDR10 with mastering metadata inside the stream
+$F -f lavfi -i testsrc2=s=1280x720:r=30:d=3 -f lavfi -i sine=f=440:d=3 -vf "zscale=tin=bt709:pin=bt709:min=bt709:t=arib-std-b67:p=bt2020:m=bt2020nc,format=yuv420p10le" -c:v libx265 -preset ultrafast -crf 20 -tag:v hvc1 -color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -x265-params log-level=error -c:a aac hdr_hlg.mov
+$F -f lavfi -i testsrc2=s=1280x720:r=30:d=3 -vf "zscale=tin=bt709:pin=bt709:min=bt709:t=smpte2084:p=bt2020:m=bt2020nc:npl=300,format=yuv420p10le" -c:v libx265 -preset ultrafast -crf 20 -tag:v hvc1 -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -x265-params "log-level=error:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400" hdr_pq.mp4
 echo "samples in $D"

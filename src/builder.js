@@ -40,7 +40,7 @@ const DEFAULTS = {
   speed: 'balanced', resolution: 'source', fps: 'source', deinterlace: 'auto', tenBit: 'keep', hwDecode: true,
   audioMode: 'auto', audioBitrate: 160, audioTracks: 'all', subsMode: 'keep',
   remuxContainer: 'mp4', audioFormat: 'mp3', audioOnlyBitrate: 192,
-  outMode: 'subfolder', outDir: '', suffix: '', jobs: 1, extraArgs: '', ui: 'basic', measure: false, smart: true, scoreSearch: false, ffVariant: 'full', sameFormat: false, targetVmaf: 93, watchDir: '', watchOn: false, ffCheck: true, ffAutoUpdate: false,
+  outMode: 'subfolder', outDir: '', suffix: '', jobs: 1, extraArgs: '', ui: 'basic', measure: false, smart: true, scoreSearch: false, ffVariant: 'full', hdr: 'keep', sameFormat: false, targetVmaf: 93, watchDir: '', watchOn: false, ffCheck: true, ffAutoUpdate: false,
 };
 
 function parseTime(t) {
@@ -232,6 +232,46 @@ function hwOrder(s, codec, caps) {
   return has(s.hw) ? [s.hw] : [];
 }
 
+// ---------- HDR ----------
+// HDR (PQ or HLG) -> SDR BT.709 on the CPU. Needs the zscale filter (in the full and essentials gyan.dev builds).
+function hdrKind(v) { return !v || !v.hdr ? null : v.transfer === 'arib-std-b67' ? 'hlg' : 'pq'; }
+function tonemapChain(v) {
+  const tin = hdrKind(v) === 'hlg' ? 'arib-std-b67' : 'smpte2084';
+  // Brightest level in the file, in units of 100 nits (given outright so every ffmpeg version maps the same way).
+  // HLG is defined up to 1000 nits; HDR10 says so in its metadata, 1000 nits when it does not.
+  const nits = tin === 'arib-std-b67' ? 1000 : (v.cll && v.cll.max) || (v.master && v.master.max) || 1000;
+  const peak = Math.max(2, Math.min(100, Math.round(nits) / 100));
+  // linear light with 100 nits = SDR white, then "mobius": everyday tones stay as they are, only highlights are compressed
+  return `zscale=tin=${tin}:pin=bt2020:min=bt2020nc:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:param=0.3:peak=${num(peak)},zscale=t=bt709:m=bt709:r=tv`;
+}
+// HDR10 static metadata handed to the CPU encoders in their own syntax (hardware encoders take it from ffmpeg).
+function hdrEncParams(encName, v) {
+  const m = v && v.master, c = v && v.cll;
+  if (!m) return [];
+  if (encName === 'libx265') {
+    const u = (x) => Math.round(x * 50000), l = (x) => Math.round(x * 10000);
+    return ['-x265-params', `master-display=G(${u(m.gx)},${u(m.gy)})B(${u(m.bx)},${u(m.by)})R(${u(m.rx)},${u(m.ry)})WP(${u(m.wx)},${u(m.wy)})L(${l(m.max)},${l(m.min)})` + (c ? `:max-cll=${c.max},${c.avg}` : '')];
+  }
+  if (encName === 'libsvtav1') {
+    const f = (x) => x.toFixed(4);
+    return ['-svtav1-params', `mastering-display=G(${f(m.gx)},${f(m.gy)})B(${f(m.bx)},${f(m.by)})R(${f(m.rx)},${f(m.ry)})WP(${f(m.wx)},${f(m.wy)})L(${f(m.max)},${f(m.min)})` + (c ? `:content-light=${c.max},${c.avg}` : '')];
+  }
+  return [];
+}
+
+// Still frames for the before/after preview. pick = { frames: [n, ...] } (by order) or { times: [sec, ...] }.
+function grabArgs(file, o) {
+  const pick = o.frames ? o.frames.map((n) => `eq(n,${n})`).join('+')
+    : o.times.map((t, i) => (i ? `gte(t,${num(t)})*lt(prev_selected_t,${num(t)})` : `gte(t,${num(t)})*isnan(prev_selected_t)`)).join('+');
+  const f = [`select='${pick}'`];
+  if (o.tonemap) f.push(o.tonemap);
+  if (o.size) f.push(`scale=${o.size.w}:${o.size.h}:flags=lanczos`);
+  f.push('format=rgb24');
+  const n = (o.frames || o.times).length;
+  return ['-hide_banner', '-nostdin', '-v', 'error', '-y', ...(o.seek ? ['-ss', num(o.seek)] : []), ...(o.dur ? ['-t', num(o.dur)] : []), '-i', file,
+    '-map', '0:v:0', '-vf', f.join(','), '-fps_mode', 'passthrough', '-frames:v', String(n), '-start_number', '0', o.pattern];
+}
+
 function buildPlan(item, settings, caps, lane) {
   const s = Object.assign({}, DEFAULTS, settings);
   const p = item.probe;
@@ -305,9 +345,24 @@ function buildPlan(item, settings, caps, lane) {
   const fps = wantFps && srcFps && wantFps < srcFps - 0.01 ? ['-r', String(wantFps)] : [];
   const deint = s.deinterlace === 'auto' && v.interlaced;
   const src10 = v.bitDepth > 8;
-  const out10 = src10 && s.tenBit === 'keep' && codec !== 'h264';
-  if (src10 && !out10) notes.push(codec === 'h264' ? '10-bit source: H.264 output is 8-bit.' : '10-bit source converted to 8-bit.');
-  if (v.hdr && !out10) notes.push('HDR source without 10-bit output will look washed out; use HEVC or AV1 with 10-bit kept.');
+  const wantSdr = !!v.hdr && s.hdr === 'sdr';
+  const out10 = src10 && s.tenBit === 'keep' && codec !== 'h264' && !wantSdr;
+  // Dolby Vision profile 5 has no HDR10/HLG picture underneath, so neither keeping nor tone mapping gives right colours
+  const dv5 = !!(v.dovi && v.dovi.profile === 5);
+  const canTonemap = feat(caps, 'filters', 'zscale') && feat(caps, 'filters', 'tonemap');
+  const toSdr = !!v.hdr && !out10 && canTonemap && !dv5;
+  const hdrOut = !!v.hdr && out10 && !dv5;
+  if (src10 && !out10 && !v.hdr) notes.push(codec === 'h264' ? '10-bit source: H.264 output is 8-bit.' : '10-bit source converted to 8-bit.');
+  if (v.hdr) {
+    const kind = hdrKind(v) === 'hlg' ? 'HLG' : 'HDR10';
+    if (dv5) notes.push('Dolby Vision profile 5 source: it has no standard HDR picture underneath, so a converted file shows wrong colours. Use Remux for this file.');
+    else if (toSdr) notes.push(wantSdr ? 'HDR source: converted to SDR (tone mapped on the CPU, slower).'
+      : `HDR source: ${codec === 'h264' ? 'H.264 output is 8-bit' : 'the output is 8-bit'}, so the picture is converted to SDR (tone mapped on the CPU, slower). Use HEVC or AV1 with 10-bit kept to keep HDR.`);
+    else if (!out10) notes.push('HDR source without 10-bit output will look washed out, and this ffmpeg build has no zscale filter to convert it to SDR. Use HEVC or AV1 with 10-bit kept.');
+    else if (v.dovi) notes.push(`Dolby Vision source: the ${kind} HDR picture is kept; the extra Dolby Vision layer is not carried over.`);
+  }
+  const colorArgs = toSdr ? ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', '-color_range', 'tv']
+    : hdrOut ? [...(v.primaries ? ['-color_primaries', v.primaries] : []), ...(v.transfer ? ['-color_trc', v.transfer] : []), ...(v.space ? ['-colorspace', v.space] : [])] : [];
 
   const tail = [];
   if (codec === 'hevc' && (c === 'mp4' || c === 'mov')) tail.push('-tag:v', 'hvc1');
@@ -321,13 +376,14 @@ function buildPlan(item, settings, caps, lane) {
     const f = [];
     if (deint) f.push('bwdif=mode=send_frame:parity=auto:deint=interlaced');
     if (dims) f.push(`scale=${dims.w}:${dims.h}:flags=lanczos`);
+    if (toSdr) f.push(tonemapChain(v));
     f.push('format=' + pix);
     return ['-vf', f.join(',')];
   };
-  const assemble = (inArgs, vf, enc) => [...head, ...inArgs, ...seek, '-i', item.path, ...map, ...vf, ...fps, ...enc, ...au.args, ...subs, ...tail];
+  const assemble = (inArgs, vf, enc) => [...head, ...inArgs, ...seek, '-i', item.path, ...map, ...vf, ...fps, ...enc, ...colorArgs, ...au.args, ...subs, ...tail];
 
   const attempts = [];
-  const gpuOk = s.hwDecode && !v.rotation && src10 === out10 && GPU_DECODABLE.has(v.codec) && PIX_420.has(v.pixFmt) && !(v.width % 2 || v.height % 2);
+  const gpuOk = s.hwDecode && !v.rotation && !toSdr && src10 === out10 && GPU_DECODABLE.has(v.codec) && PIX_420.has(v.pixFmt) && !(v.width % 2 || v.height % 2);
 
   for (const hw of hwOrder(s, codec, caps, lane)) {
     const enc = videoEncArgs(hw, codec, s, kbps);
@@ -353,12 +409,12 @@ function buildPlan(item, settings, caps, lane) {
   if (s.hw !== 'auto' && s.hw !== 'cpu' && !attempts.length) notes.push(`${HW_NAME[s.hw]} cannot encode ${codec.toUpperCase()} on this PC; using the CPU.`);
   const cpuEnc = videoEncArgs('cpu', codec, s, kbps, caps);
   if (feat(caps, 'enc', cpuEnc[1])) {
-    attempts.push({ label: 'CPU', hw: 'cpu', args: assemble([], swFilters(out10 ? 'yuv420p10le' : 'yuv420p'), cpuEnc) });
+    attempts.push({ label: 'CPU', hw: 'cpu', args: assemble([], swFilters(out10 ? 'yuv420p10le' : 'yuv420p'), [...cpuEnc, ...(hdrOut ? hdrEncParams(cpuEnc[1], v) : [])]) });
     if (codec === 'av1' && attempts.length === 1 && cpuEnc[1] === 'libaom-av1') notes.push('AV1 on the CPU is very slow with this ffmpeg build.');
   } else if (attempts.length) notes.push(`This ffmpeg build has no CPU encoder for ${codec.toUpperCase()}; only the graphics card can do it.`);
   else return { error: `This ffmpeg build cannot encode ${codec.toUpperCase()} on this PC (no ${cpuEnc[1]} and no working graphics encoder).` };
 
-  return { ext: c, duration: tr.duration, notes, attempts, dims, kbps, out10, trim: tr, comparable: !fps.length && !deint, smart, srcKbps, codec, keptFormat };
+  return { ext: c, duration: tr.duration, notes, attempts, dims, kbps, out10, trim: tr, comparable: !fps.length && !deint && !toSdr, toSdr, hdrOut, audioKbps: au.kbps, smart, srcKbps, codec, keptFormat };
 }
 
 // Tiny test encodes used at startup to see which hardware encoders really work.
@@ -435,4 +491,4 @@ function parseMeasure(stderr) {
 
 function commandLine(exe, args) { return [exe, ...args].map(quoteArg).join(' '); }
 
-module.exports = { alreadyConverted, SMART_VMAF, ALIGN_OFFSETS, canSmartSkip, initialSearchQ, qualityRange, qualityValue, srcVideoKbps, measureArgs, alignAllArgs, parseAlignAll, parseMeasure, DEFAULTS, buildPlan, probeArgs, parseTime, fmtTime, splitArgs, commandLine, targetDims, videoEncArgs, HW_NAME, QUALITY };
+module.exports = { hdrKind, tonemapChain, hdrEncParams, grabArgs, alreadyConverted, SMART_VMAF, ALIGN_OFFSETS, canSmartSkip, initialSearchQ, qualityRange, qualityValue, srcVideoKbps, measureArgs, alignAllArgs, parseAlignAll, parseMeasure, DEFAULTS, buildPlan, probeArgs, parseTime, fmtTime, splitArgs, commandLine, targetDims, videoEncArgs, HW_NAME, QUALITY };

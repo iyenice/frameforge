@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' ffprev:">
 <title>FrameForge</title>
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -84,6 +84,7 @@
       </div>
       <div class="grid2">
           <label>10-bit sources<select data-k="tenBit"><option value="keep">Keep 10-bit (HEVC/AV1)</option><option value="8bit">Convert to 8-bit</option></select></label>
+          <label title="HDR and Dolby Vision clips (many phone videos). Keep HDR needs HEVC or AV1 with 10-bit kept; anything else is converted to SDR so it does not look washed out.">HDR sources<select data-k="hdr"><option value="keep">Keep HDR</option><option value="sdr">Convert to SDR</option></select></label>
           <label>Interlaced sources<select data-k="deinterlace"><option value="auto">Deinterlace</option><option value="off">Leave as is</option></select></label>
           <label class="check"><input type="checkbox" data-k="hwDecode"> Decode on the GPU too</label>
           <label class="check" title="A result that saves less than 10% is thrown away and the file is reported as already efficient."><input type="checkbox" data-k="smart"> Skip files that do not shrink</label>
@@ -130,6 +131,24 @@
   <div class="total"><div id="totalBar"></div></div>
   <button id="go" class="primary">Start</button>
 </footer>
+<div id="cmp" hidden>
+  <div class="cmpBox" role="dialog" aria-label="Preview">
+    <div class="cmpHead">
+      <b id="cmpTitle"></b>
+      <span class="grow"></span>
+      <div class="seg" id="cmpFrame" role="group" aria-label="Picture"></div>
+      <div class="seg" id="cmpZoom" role="group" aria-label="Zoom"><button data-z="fit" class="on">Fit</button><button data-z="full">100%</button></div>
+      <button id="cmpPlay" class="ghost small" title="Open the encoded sample in your video player">Play sample</button>
+      <button id="cmpClose" class="small">Close</button>
+    </div>
+    <div id="cmpStage"><div id="cmpScroll"><div id="cmpView"><img id="cmpA" alt="Original"><img id="cmpB" alt="Result"><div id="cmpBar"></div></div></div><span class="cmpTag l">Original</span><span class="cmpTag r">Result</span><div id="cmpMsg"></div></div>
+    <div class="cmpFoot">
+      <label class="cmpPosL">Where in the file<input type="range" id="cmpPos" min="0" max="100" value="50"></label>
+      <button id="cmpRedo" class="small">Preview here</button>
+      <div id="cmpStats"></div>
+    </div>
+  </div>
+</div>
 <div id="drop">Drop to add</div>
 <script src="renderer.js"></script>
 </body>

@@ -5,7 +5,7 @@ const $$ = (s, r) => [...(r || document).querySelectorAll(s)];
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 
 const ENCODE_KEYS = ['mode', 'container', 'vcodec', 'rateMode', 'quality', 'customQ', 'targetMB', 'bitrateK', 'speed', 'resolution', 'fps',
-  'audioMode', 'audioBitrate', 'audioTracks', 'subsMode', 'remuxContainer', 'audioFormat', 'audioOnlyBitrate', 'tenBit', 'deinterlace', 'targetVmaf'];
+  'audioMode', 'audioBitrate', 'audioTracks', 'subsMode', 'remuxContainer', 'audioFormat', 'audioOnlyBitrate', 'tenBit', 'deinterlace', 'targetVmaf', 'hdr'];
 const NUMERIC = new Set(['targetVmaf', 'customQ', 'targetMB', 'bitrateK', 'audioBitrate', 'audioOnlyBitrate', 'jobs']);
 const BUILTIN = [
   { name: 'MP4 · HEVC — small files, iPhone and TV friendly', s: { mode: 'video', container: 'mp4', vcodec: 'hevc' } },
@@ -207,6 +207,7 @@ function renderList() {
     const msg = el('span', 'msg', statusText(it)); msg.title = msg.textContent; pc.append(pr, msg);
     const act = el('div', 'act');
     if (it.state === 'done') { const b = el('button', 'ib', 'Show'); b.dataset.act = 'reveal'; b.title = 'Show the result in its folder'; act.append(b); }
+    if (it.probe && it.probe.video && S.settings.mode === 'video') { const p = el('button', 'ib ghost', 'Preview'); p.dataset.act = 'compare'; p.title = 'Encode a few seconds with the current settings and compare the picture with the original'; act.append(p); }
     if (it.probe) { const t = el('button', 'ib ghost', it.trim.start || it.trim.end ? 'Trim ✓' : 'Trim'); t.dataset.act = 'trim'; t.title = 'Cut a part out of this file'; act.append(t); }
     const x = el('button', 'ib ghost', '✕'); x.dataset.act = 'remove'; x.title = 'Remove from the list'; x.setAttribute('aria-label', 'Remove'); act.append(x);
     row.append(nm, src, el('div', 'tgt', !it.probe ? '' : na ? '–' : (it.state === 'done' && it.doneTarget) || tgt), el('div', 'enc', !it.probe ? '' : na ? '–' : encText(it)), pc, el('div', 'res', it.probe ? resText(it) : ''), act);
@@ -331,6 +332,80 @@ function updatePreview() {
   }, 120);
 }
 
+// ---------- before / after preview ----------
+const C = { open: false, item: null, res: null, frame: 0, split: 50, zoom: 'fit', seq: 0, busy: false };
+function cmpLayout() {
+  const r = C.res; if (!r) return;
+  const st = $('#cmpScroll'), k = C.zoom === 'fit' ? Math.min(1, (st.clientWidth - 2) / r.w, (st.clientHeight - 2) / r.h) : 1;
+  for (const i of [$('#cmpA'), $('#cmpB')]) { i.style.width = Math.round(r.w * k) + 'px'; i.style.height = Math.round(r.h * k) + 'px'; }
+}
+function cmpSplit(pct) {
+  C.split = Math.max(0, Math.min(100, pct));
+  $('#cmpB').style.clipPath = `inset(0 0 0 ${C.split}%)`;
+  $('#cmpBar').style.left = C.split + '%';
+}
+function cmpPosText() {
+  const it = C.item; if (!it) return;
+  const d = it.probe.duration || 0;
+  $('.cmpPosL').firstChild.textContent = 'Where in the file' + (d ? ': about ' + fmtTime(d * (+$('#cmpPos').value / 100)) : '');
+}
+function cmpShow() {
+  const r = C.res, has = !!r;
+  $('#cmpView').style.display = has ? '' : 'none'; $('#cmp').classList.toggle('empty', !has);
+  $('#cmpPlay').disabled = !has; $('#cmpRedo').disabled = C.busy;
+  const fb = $('#cmpFrame'); fb.textContent = '';
+  if (!has) { $('#cmpStats').textContent = ''; return; }
+  $('#cmpMsg').textContent = '';
+  r.frames.forEach((_f, i) => { const b = el('button', i === C.frame ? 'on' : '', 'Picture ' + (i + 1)); b.dataset.f = i; fb.append(b); });
+  $('#cmpA').src = r.frames[C.frame].src; $('#cmpB').src = r.frames[C.frame].out;
+  for (const b of $$('#cmpZoom button')) b.classList.toggle('on', b.dataset.z === C.zoom);
+  const trimmed = !!(C.item.trim.start || C.item.trim.end);
+  const pct = r.srcBytes && !trimmed ? Math.round((r.est / r.srcBytes - 1) * 100) : null;
+  const a = [`${Math.round(r.len)} s sample from ${fmtTime(r.start)}`, r.label, `whole file about ${fmtSize(r.est)}` + (pct != null ? ` (${pct > 0 ? '+' : ''}${pct}% vs ${fmtSize(r.srcBytes)})` : '')];
+  if (r.score) a.push(r.score.vmaf != null ? 'VMAF ' + r.score.vmaf.toFixed(1) + ' on this sample' : 'SSIM ' + r.score.ssim.toFixed(3) + ' on this sample');
+  $('#cmpStats').textContent = a.join('  ·  ') + (r.notes.length ? '\n' + r.notes.join(' ') : '');
+  cmpLayout(); cmpSplit(C.split);
+}
+async function openCompare(it) {
+  readForm();
+  if (C.item !== it) { $('#cmpPos').value = 50; C.split = 50; C.zoom = 'fit'; }
+  C.item = it; C.open = true; C.res = null; C.busy = true; const seq = ++C.seq;
+  $('#cmp').hidden = false; $('#cmpTitle').textContent = it.name; cmpPosText();
+  $('#cmpMsg').textContent = 'Encoding a short sample with the current settings…';
+  cmpShow();
+  const r = await FF.compare({ path: it.path, probe: it.probe, trim: it.trim }, S.settings, { pos: +$('#cmpPos').value / 100 });
+  if (seq !== C.seq || !C.open) return;
+  C.busy = false;
+  if (r.cancelled) return;
+  if (r.error) { $('#cmpMsg').textContent = r.error; return cmpShow(); }
+  C.res = r; C.frame = Math.min(1, r.frames.length - 1);
+  cmpShow();
+}
+function closeCompare() {
+  if (!C.open) return;
+  C.open = false; C.seq++; C.res = null; C.busy = false;
+  $('#cmp').hidden = true; $('#cmpA').removeAttribute('src'); $('#cmpB').removeAttribute('src');
+  FF.compareClose();
+}
+function wireCompare() {
+  $('#cmpClose').onclick = closeCompare;
+  $('#cmpPlay').onclick = () => FF.comparePlay();
+  $('#cmpRedo').onclick = () => { if (C.item) openCompare(C.item); };
+  $('#cmpPos').oninput = cmpPosText;
+  $('#cmpFrame').onclick = (e) => { const f = e.target.dataset.f; if (f != null && C.res) { C.frame = +f; cmpShow(); } };
+  $('#cmpZoom').onclick = (e) => { const z = e.target.dataset.z; if (!z || z === C.zoom) return; C.zoom = z; cmpShow(); const sc = $('#cmpScroll'); sc.scrollLeft = (sc.scrollWidth - sc.clientWidth) / 2; sc.scrollTop = (sc.scrollHeight - sc.clientHeight) / 2; };
+  // move the mouse to slide between original and result; hold the button and drag to move around at 100%
+  $('#cmpView').addEventListener('mousemove', (e) => {
+    if (e.buttons & 1) { $('#cmp').classList.add('pan'); $('#cmpScroll').scrollBy(-e.movementX, -e.movementY); return; }
+    const b = $('#cmpA').getBoundingClientRect(); if (b.width) cmpSplit(((e.clientX - b.left) / b.width) * 100);
+  });
+  $('#cmpView').addEventListener('mousedown', (e) => e.preventDefault());
+  window.addEventListener('mouseup', () => $('#cmp').classList.remove('pan'));
+  window.addEventListener('resize', () => { if (C.open) cmpLayout(); });
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && C.open) closeCompare(); });
+  $('#cmp').addEventListener('mousedown', (e) => { if (e.target.id === 'cmp') closeCompare(); });
+}
+
 // ---------- actions ----------
 function addItems(items, fromWatch) {
   const byPath = new Map(S.items.map((i, idx) => [i.path.toLowerCase(), idx]));
@@ -361,6 +436,7 @@ async function start(auto) {
 }
 
 function wire() {
+  wireCompare();
   $('#addFiles').onclick = async () => addItems(await FF.pickFiles());
   $('#addFolder').onclick = async () => addItems(await FF.pickFolder());
   $('#clearDone').onclick = () => { S.items = S.items.filter((i) => i.state !== 'done' && i.probe); if (!S.items.length) S.batch = null; renderList(); updatePreview(); };
@@ -442,6 +518,7 @@ function wire() {
     const act = e.target.dataset.act;
     if (act === 'remove') { if (['queued', 'running'].includes(it.state)) return; S.items = S.items.filter((i) => i !== it); renderList(); updatePreview(); return; }
     if (act === 'reveal') return FF.reveal(it.outPath);
+    if (act === 'compare') { S.selected = it.id; $$('.item').forEach((r) => r.classList.toggle('sel', +r.dataset.id === it.id)); updatePreview(); return openCompare(it); }
     if (act === 'trim') { it.trimOpen = !it.trimOpen; S.selected = it.id; renderList(); updatePreview(); return; }
     if (e.target.tagName === 'INPUT') return;
     if (S.selected !== it.id) { S.selected = it.id; $$('.item').forEach((r) => r.classList.toggle('sel', +r.dataset.id === it.id)); updatePreview(); }
@@ -510,4 +587,4 @@ window.addEventListener('unhandledrejection', (e) => fatal(e.reason));
 })();
 
 // used by the built-in self test
-window.__test = { S, showFfUpdate: (u) => { S.ffUpdate = u; renderChips(); }, addPaths: async (p) => addItems(await FF.addPaths(p)), start, set: (o) => { Object.assign(S.settings, o); writeForm(); settingsChanged(); } };
+window.__test = { S, C, compare: (i, pos) => { if (pos != null) { C.item = S.items[i]; $('#cmpPos').value = pos; } return openCompare(S.items[i]); }, cmpSplit, closeCompare, showFfUpdate: (u) => { S.ffUpdate = u; renderChips(); }, addPaths: async (p) => addItems(await FF.addPaths(p)), start, set: (o) => { Object.assign(S.settings, o); writeForm(); settingsChanged(); } };

@@ -5,12 +5,12 @@ const assert = require('assert');
 const fs = require('fs'), path = require('path'), os = require('os');
 const { execFileSync, spawnSync } = require('child_process');
 const B = require('../src/builder');
-const { parseProbe } = require('../src/probe');
+const { parseProbe, FRAME_SIDE_ARGS, needsFrameSide, applyFrameSide } = require('../src/probe');
 const SAMPLES = process.env.SAMPLES || require('path').join(__dirname, 'samples');
 const OUT = fs.mkdtempSync(path.join(os.tmpdir(), 'fftest-'));
 let pass = 0, fail = 0;
 const t = (name, fn) => { try { fn(); pass++; console.log('  ok  ' + name); } catch (e) { fail++; console.log('FAIL  ' + name + '\n      ' + String(e.message).split('\n').slice(0, 6).join('\n      ')); } };
-const probe = (f) => parseProbe(JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', f])));
+const probe = (f) => { const p = parseProbe(JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', f]))); return needsFrameSide(p) ? applyFrameSide(p, JSON.parse(execFileSync('ffprobe', [...FRAME_SIDE_ARGS, f]))) : p; };
 const item = (name, trim) => { const f = path.join(SAMPLES, name); return { path: f, probe: probe(f), trim: trim || { start: '', end: '' } }; };
 const ALL = { ready: true, nvenc: { h264: 1, hevc: 1, av1: 1 }, qsv: { h264: 1, hevc: 1, av1: 1 }, amf: {} };
 const NONE = { ready: true, nvenc: {}, qsv: {}, amf: {} };
@@ -181,10 +181,94 @@ if (fs.existsSync(STR)) {
         if (a.args[i - 1] === '-vf') x.split(',').forEach((f) => { vals.add(f.split('=')[0]); (f.match(/[a-z_]+(?==)/g) || []).slice(1).forEach((o) => vals.add(o)); });
       });
     }
+  const scan = (args) => args.forEach((x, i) => {
+    if (/^-[a-z]/i.test(x) && !/^-\d/.test(x)) names.add(x.slice(1).split(':')[0]);
+    if (args[i - 1] === '-vf') x.split(',').forEach((f) => { if (/^[a-z_]+=/.test(f)) vals.add(f.split('=')[0]); });
+  });
+  if (fs.existsSync(path.join(SAMPLES, 'hdr_pq.mp4'))) {
+    const pq = item('hdr_pq.mp4');
+    for (const vc of ['hevc', 'av1', 'h264']) for (const a of B.buildPlan(pq, { vcodec: vc }, { ready: true, nvenc: { hevc: 1 }, qsv: {}, amf: {}, enc: ['libx264', 'libx265', 'libsvtav1'] }).attempts) scan(a.args);
+    scan(B.grabArgs('x', { frames: [1], tonemap: B.tonemapChain(pq.probe.video), size: { w: 2, h: 2 }, pattern: 'p' }));
+    ['desat', 'prev_selected_t'].forEach((x) => vals.add(x));
+  }
   const skip = new Set(['nostdin', 'nostats', 'y', 'i', 'v', 'c', 't', 'r', 'ss', 'rc', 'cq', 'b', 'w', 'h', 'crf', 'map', 'tune', 'copy']);
   const missing = [...names, ...vals].filter((x) => x.length >= 4 && !skip.has(x) && !words.has(x));
   t(`${names.size} option names and ${vals.size} encoder/filter names found in ffmpeg.exe`, () => assert.deepStrictEqual(missing, []));
 } else console.log('  (skipped: no strings dump)');
+
+console.log('HDR and Dolby Vision');
+const hasHdr = fs.existsSync(path.join(SAMPLES, 'hdr_hlg.mov')) && fs.existsSync(path.join(SAMPLES, 'hdr_pq.mp4'));
+if (hasHdr) {
+  const hlg = item('hdr_hlg.mov'), pq = item('hdr_pq.mp4');
+  const FULLF = Object.assign({}, NONE, { filters: ['zscale', 'tonemap', 'scale'], enc: ['libx264', 'libx265', 'libsvtav1'] });
+  const vfOf = (a) => a.args[a.args.indexOf('-vf') + 1] || '';
+  const firstFrameSide = (f) => JSON.parse(execFileSync('ffprobe', [...FRAME_SIDE_ARGS, f])).frames[0].side_data_list || [];
+  const yavg = (f) => { const r = spawnSync('ffmpeg', ['-hide_banner', '-v', 'error', '-i', f, '-vf', 'format=yuv420p,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-', '-frames:v', '20', '-f', 'null', '-'], { encoding: 'utf8' }); const v = [...r.stdout.matchAll(/YAVG=([\d.]+)/g)].map((m) => +m[1]); return v.reduce((a, b) => a + b, 0) / v.length; };
+  t('probe: HLG and PQ recognised; HDR10 mastering metadata read from the first frame', () => {
+    assert.strictEqual(B.hdrKind(hlg.probe.video), 'hlg'); assert.strictEqual(B.hdrKind(pq.probe.video), 'pq'); assert.strictEqual(B.hdrKind(h264.probe.video), null);
+    assert.strictEqual(hlg.probe.video.primaries, 'bt2020'); assert.strictEqual(hlg.probe.video.space, 'bt2020nc');
+    const m = pq.probe.video.master; assert(m, 'master'); assert(Math.abs(m.rx - 0.68) < 1e-6 && Math.abs(m.max - 1000) < 1e-6 && Math.abs(m.min - 0.005) < 1e-9);
+    assert.deepStrictEqual(pq.probe.video.cll, { max: 1000, avg: 400 });
+  });
+  t('HLG -> HEVC keeps HDR: 10-bit, same colour tags, no tone mapping, still scored', () => {
+    const r = convert(hlg, { vcodec: 'hevc' }, FULLF);
+    assert(r.plan.hdrOut && !r.plan.toSdr && r.plan.comparable); assert(!/tonemap/.test(vfOf(r.plan.attempts[0])));
+    assert(has(r.plan.attempts[0].args, '-color_primaries', 'bt2020', '-color_trc', 'arib-std-b67', '-colorspace', 'bt2020nc'));
+    assert.strictEqual(r.p.video.bitDepth, 10); assert.strictEqual(r.p.video.transfer, 'arib-std-b67'); assert.strictEqual(r.p.video.primaries, 'bt2020'); assert.strictEqual(r.p.video.space, 'bt2020nc');
+  });
+  t('HDR10 -> HEVC on the CPU: mastering display and light level survive in the result', () => {
+    const r = convert(pq, { vcodec: 'hevc' }, FULLF);
+    assert(has(r.plan.attempts[0].args, '-x265-params', 'master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400'));
+    const side = firstFrameSide(r.out), md = side.find((x) => /Mastering/.test(x.side_data_type)), cl = side.find((x) => /Content light/.test(x.side_data_type));
+    assert(md && md.red_x === '34000/50000' && md.max_luminance === '10000000/10000', JSON.stringify(side)); assert(cl && cl.max_content === 1000 && cl.max_average === 400);
+    assert.strictEqual(r.p.video.transfer, 'smpte2084');
+  });
+  t('HDR10 -> AV1 (SVT) gets the metadata in SVT syntax', () => {
+    const a = B.buildPlan(pq, { vcodec: 'av1' }, FULLF).attempts[0].args;
+    assert(has(a, '-svtav1-params', 'mastering-display=G(0.2650,0.6900)B(0.1500,0.0600)R(0.6800,0.3200)WP(0.3127,0.3290)L(1000.0000,0.0050):content-light=1000,400'), a.join(' '));
+  });
+  t('HLG -> H.264 is tone mapped to SDR: 8-bit BT.709, not washed out, no score', () => {
+    const r = convert(hlg, { vcodec: 'h264' }, FULLF);
+    assert(r.plan.toSdr && !r.plan.hdrOut && !r.plan.comparable); assert(/zscale=tin=arib-std-b67.*tonemap=tonemap=mobius:param=0.3:peak=10,/.test(vfOf(r.plan.attempts[0])));
+    assert(r.plan.notes.some((x) => /converted to SDR/.test(x)), r.plan.notes.join('|'));
+    assert.strictEqual(r.p.video.bitDepth, 8); assert.strictEqual(r.p.video.transfer, 'bt709'); assert.strictEqual(r.p.video.primaries, 'bt709'); assert(!r.p.video.hdr);
+    const ref = path.join(OUT, 'sdrref.mp4'); spawnSync('ffmpeg', ['-hide_banner', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=30:d=1', '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-crf', '12', ref]);
+    const a = yavg(r.out), b = yavg(ref); assert(Math.abs(a - b) < 30, `brightness ${a.toFixed(1)} vs SDR reference ${b.toFixed(1)}`);
+  });
+  t('HDR10 -> HEVC with "Convert to SDR": 8-bit BT.709 HEVC', () => {
+    const r = convert(pq, { vcodec: 'hevc', hdr: 'sdr' }, FULLF);
+    assert(r.plan.toSdr && !r.plan.out10); assert(/zscale=tin=smpte2084.*peak=10,/.test(vfOf(r.plan.attempts[0]))); assert(/peak=40,/.test(B.tonemapChain({ hdr: true, transfer: 'smpte2084', master: { max: 4000 } }))); assert(!r.plan.attempts[0].args.includes('-x265-params'));
+    assert.strictEqual(r.p.video.bitDepth, 8); assert.strictEqual(r.p.video.transfer, 'bt709'); assert.strictEqual(r.p.video.codec, 'hevc');
+  });
+  t('tone mapping never takes the all-GPU path; the graphics card still encodes', () => {
+    const p = B.buildPlan(hlg, { vcodec: 'h264', hw: 'auto' }, Object.assign({}, ALL, { filters: ['zscale', 'tonemap', 'scale_cuda', 'vpp_qsv'] }));
+    assert(p.attempts.length >= 3); for (const a of p.attempts) { assert(!a.args.includes('-hwaccel_output_format'), a.label); assert(/tonemap/.test(vfOf(a)), a.label); }
+    assert.strictEqual(p.attempts[0].hw, 'nvenc');
+    const keep = B.buildPlan(hlg, { vcodec: 'hevc', hw: 'auto' }, Object.assign({}, ALL, { filters: ['zscale', 'tonemap', 'scale_cuda', 'vpp_qsv'] }));
+    assert(keep.attempts[0].args.includes('-hwaccel_output_format') && has(keep.attempts[0].args, '-color_trc', 'arib-std-b67'), 'HDR kept on the GPU path with tags');
+  });
+  t('ffmpeg build without zscale: no tone mapping, clear warning', () => {
+    const p = B.buildPlan(hlg, { vcodec: 'h264' }, Object.assign({}, NONE, { filters: ['scale', 'tonemap'], enc: ['libx264'] }));
+    assert(!p.toSdr && !/tonemap/.test(vfOf(p.attempts[0]))); assert(p.notes.some((x) => /washed out.*no zscale/.test(x)));
+  });
+  t('Dolby Vision: profile 8 keeps the HLG picture with a note; profile 5 is not converted blindly', () => {
+    const dv8 = { path: hlg.path, trim: hlg.trim, probe: Object.assign({}, hlg.probe, { video: Object.assign({}, hlg.probe.video, { dovi: { profile: 8, compat: 4 } }) }) };
+    const p8 = B.buildPlan(dv8, { vcodec: 'hevc' }, FULLF); assert(p8.hdrOut); assert(p8.notes.some((x) => /Dolby Vision source: the HLG HDR picture is kept/.test(x)), p8.notes.join('|'));
+    const dv5 = { path: pq.path, trim: pq.trim, probe: Object.assign({}, pq.probe, { video: Object.assign({}, pq.probe.video, { dovi: { profile: 5, compat: 0 } }) }) };
+    for (const vc of ['hevc', 'h264']) { const p5 = B.buildPlan(dv5, { vcodec: vc }, FULLF); assert(!p5.toSdr && !p5.hdrOut); assert(p5.notes.some((x) => /profile 5.*Use Remux/.test(x))); assert(!/tonemap/.test(vfOf(p5.attempts[0]))); assert(!p5.attempts[0].args.includes('-color_trc')); }
+    const pp = parseProbe({ format: { duration: '1' }, streams: [{ index: 0, codec_type: 'video', codec_name: 'hevc', width: 1920, height: 1080, pix_fmt: 'yuv420p10le', color_transfer: 'arib-std-b67', side_data_list: [{ side_data_type: 'DOVI configuration record', dv_profile: 8, dv_bl_signal_compatibility_id: 4 }] }] });
+    assert.deepStrictEqual(pp.video.dovi, { profile: 8, compat: 4 }); assert(pp.video.hdr);
+  });
+  t('preview stills: by frame number and by time, HDR tone mapped, right size', () => {
+    const d = fs.mkdtempSync(path.join(OUT, 'grab'));
+    let r = spawnSync('ffmpeg', B.grabArgs(hlg.path, { seek: 0.5, dur: 2, frames: [3, 20, 40], tonemap: B.tonemapChain(hlg.probe.video), size: { w: 640, h: 360 }, pattern: path.join(d, 'a-%d.png') }), { encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr); assert.deepStrictEqual(fs.readdirSync(d).sort(), ['a-0.png', 'a-1.png', 'a-2.png']);
+    const dim = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=width,height,pix_fmt', '-of', 'csv=p=0', path.join(d, 'a-1.png')], { encoding: 'utf8' }).trim(); assert.strictEqual(dim, '640,360,rgb24');
+    r = spawnSync('ffmpeg', B.grabArgs(h264.path, { times: [0.6, 2, 3.4], pattern: path.join(d, 'b-%d.png') }), { encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr); assert.strictEqual(fs.readdirSync(d).filter((x) => x[0] === 'b').length, 3);
+  });
+  t('settings: HDR default is keep', () => assert.strictEqual(B.DEFAULTS.hdr, 'keep'));
+} else console.log('  (skipped: run tests/make-samples.sh for the HDR samples)');
 
 console.log('real conversions (CPU path, local ffmpeg)');
 t('H.264 MP4, keep audio', () => { const r = convert(h264, { vcodec: 'h264' }); assert.strictEqual(r.p.video.codec, 'h264'); assert.strictEqual(r.p.audio[0].codec, 'aac'); assert(Math.abs(r.p.duration - 4) < 0.2); });

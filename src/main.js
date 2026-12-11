@@ -1,11 +1,12 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, shell, powerSaveBlocker, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, powerSaveBlocker, net, protocol } = require('electron');
+const { pathToFileURL } = require('url');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { spawn, execFile } = require('child_process');
 const B = require('./builder');
-const { parseProbe } = require('./probe');
+const { parseProbe, FRAME_SIDE_ARGS, needsFrameSide, applyFrameSide } = require('./probe');
 const U = require('./updater');
 
 const APP_VERSION = '1.2.0';
@@ -129,7 +130,9 @@ async function probeFile(file) {
   const r = await run(FFPROBE, ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file], 60000);
   if (!r.ok) return { error: 'ffmpeg cannot read this file (' + ((r.stderr.trim().split(/\r?\n/).pop() || '').split(': ').pop() || 'unknown format').slice(0, 120) + ')' };
   let j; try { j = JSON.parse(r.stdout); } catch { return { error: 'Cannot read this file' }; }
-  return parseProbe(j);
+  const p = parseProbe(j);
+  if (needsFrameSide(p)) { const f = await run(FFPROBE, [...FRAME_SIDE_ARGS, file], 30000); if (f.ok) { try { applyFrameSide(p, JSON.parse(f.stdout)); } catch {} } }
+  return p;
 }
 
 function expand(paths) {
@@ -198,7 +201,7 @@ function runAttempt(job, attempt, tmpOut, duration, rawArgs, silent) {
     const args = rawArgs || [...attempt.args, tmpOut];
     log(`#${job.id} try "${attempt.label}": ${B.commandLine(FFMPEG, args)}`);
     const child = spawn(FFMPEG, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    running.add(child);
+    running.add(child); job.child = child;
     let err = '', buf = '', last = 0, settled = false; const st = {};
     const finish = (res) => { if (settled) return; settled = true; running.delete(child); resolve(res); };
     child.stdout.on('data', (d) => {
@@ -785,6 +788,82 @@ function cancelAll() {
 }
 
 // ---------- IPC ----------
+// ---------- before / after preview ----------
+// Encodes a few seconds with the current settings and returns matching still frames of source and result.
+const cmpDir = () => path.join(os.tmpdir(), 'frameforge-preview-' + process.pid);
+let cmpJob = null, cmpSeq = 0;
+function cancelCompare() { if (cmpJob) { cmpJob.cancel = true; try { if (cmpJob.child) cmpJob.child.kill(); } catch {} cmpJob = null; } }
+function clearCompare() { cancelCompare(); try { fs.rmSync(cmpDir(), { recursive: true, force: true }); } catch {} }
+async function comparePreview(item, s0, opts) {
+  if (busy) return { error: 'Wait until the running conversions have finished.' };
+  if (!item || !item.probe) return { error: 'This file cannot be read.' };
+  const s = Object.assign({}, B.DEFAULTS, s0);
+  if (s.mode !== 'video') return { error: 'Preview is for Convert. Remux and Audio only do not change the picture.' };
+  const full = B.buildPlan(item, s, caps);
+  if (full.error) return { error: full.error };
+  const dur = full.duration, v = item.probe.video;
+  if (!dur) return { error: 'This file does not report its length, so a sample cannot be cut from it.' };
+  cancelCompare(); cancelled = false;
+  const job = { id: 'preview-' + (++cmpSeq), cancel: false }; cmpJob = job;
+  const dir = cmpDir();
+  try { fs.rmSync(dir, { recursive: true, force: true }); fs.mkdirSync(dir, { recursive: true }); } catch (e) { return { error: 'Cannot write to the temporary folder: ' + e.message }; }
+  const len = Math.min(4, dur), pos = Math.max(0, Math.min(1, Number(opts && opts.pos) >= 0 ? Number(opts.pos) : 0.5));
+  const start = full.trim.start + (dur - len) * pos;
+  const notes = [];
+  const sSet = Object.assign({}, s, { _sample: true, audioMode: 'none', subsMode: 'none', smart: false });
+  if (full.kbps) Object.assign(sSet, { rateMode: 'bitrate', bitrateK: full.kbps });
+  else if (s.rateMode === 'vmaf' || (s.rateMode === 'quality' && s.scoreSearch && s.quality !== 'custom')) {
+    const want = Number(s.targetVmaf) || 93;
+    Object.assign(sSet, { rateMode: 'quality', quality: s.rateMode === 'vmaf' ? (want >= 95 ? 'veryhigh' : want >= 93 ? 'high' : want >= 89 ? 'medium' : 'small') : s.quality });
+    notes.push('Shown at the fixed quality setting; the real run tests samples and may pick a different one.');
+  }
+  const plan = B.buildPlan(Object.assign({}, item, { trim: { start: start.toFixed(3), end: (start + len).toFixed(3) } }), sSet, caps);
+  if (plan.error) return { error: plan.error };
+  const out = path.join(dir, 'sample.' + plan.ext);
+  let used = null, lastErr = '';
+  for (const a of plan.attempts) {
+    const r = await runAttempt(job, a, out, 0, null, true);
+    if (job.cancel) return { cancelled: true };
+    if (r.ok && fs.existsSync(out) && fs.statSync(out).size > 0) { used = a; break; }
+    lastErr = (r.err || '').split(/\r?\n/).filter(Boolean).pop() || 'unknown error';
+    log(`${job.id} "${a.label}" failed: ${lastErr}`);
+  }
+  if (!used) return { error: 'The sample could not be encoded: ' + lastErr.slice(0, 200) };
+  const off = plan.comparable ? await alignOffset(job, out, item.path, plan) : { d: 0, r: 0 };
+  if (job.cancel) return { cancelled: true };
+  // three stills: early, middle, late in the sample
+  const cap = 3840, sw = v.dispW || v.width, sh = v.dispH || v.height, k = Math.min(1, cap / Math.max(sw, sh));
+  const size = { w: Math.max(2, Math.round(sw * k)), h: Math.max(2, Math.round(sh * k)) };
+  const canTm = (caps.filters || []).includes('zscale') && (caps.filters || []).includes('tonemap');
+  const srcTm = v.hdr && canTm ? B.tonemapChain(v) : null, outTm = plan.hdrOut && canTm ? B.tonemapChain(v) : null;
+  const nFrames = Math.max(1, Math.floor(len * (v.fps || 25)) - 4);
+  const picks = [0.15, 0.5, 0.85].map((f) => Math.round(f * (nFrames - 1))).filter((n, i, a) => a.indexOf(n) === i);
+  const times = [0.15, 0.5, 0.85].map((f) => f * len);
+  const srcPick = plan.comparable ? { frames: picks.map((n) => n + off.r) } : { times };
+  const outPick = plan.comparable ? { frames: picks.map((n) => n + off.d) } : { times };
+  const [g1, g2] = await Promise.all([
+    run(FFMPEG, B.grabArgs(item.path, Object.assign({ seek: start, dur: len, tonemap: srcTm, size: k < 1 ? size : null, pattern: path.join(dir, 'src-%d.png') }, srcPick)), 180000),
+    run(FFMPEG, B.grabArgs(out, Object.assign({ tonemap: outTm, size, pattern: path.join(dir, 'out-%d.png') }, outPick)), 180000),
+  ]);
+  if (job.cancel) return { cancelled: true };
+  const frames = [];
+  for (let i = 0; i < 3; i++) if (fs.existsSync(path.join(dir, `src-${i}.png`)) && fs.existsSync(path.join(dir, `out-${i}.png`))) frames.push({ src: `ffprev://p/${job.id}/src-${i}.png`, out: `ffprev://p/${job.id}/out-${i}.png` });
+  if (!frames.length) return { error: 'The preview pictures could not be made: ' + ((g1.stderr || g2.stderr || '').trim().split(/\r?\n/).pop() || 'unknown error').slice(0, 200) };
+  let score = null;
+  if (plan.comparable) {
+    const metric = (caps.filters || []).includes('libvmaf') ? 'vmaf' : 'ssim';
+    const sc = await measureFile(job, out, item.path, plan, metric, off);
+    if (job.cancel) return { cancelled: true };
+    if (sc != null) score = { [metric]: sc };
+  }
+  const sampleBytes = fs.statSync(out).size;
+  const est = Math.round((sampleBytes / len) * dur + (full.audioKbps || 0) * 125 * dur);
+  if (v.hdr && (srcTm || outTm)) notes.push('HDR is shown tone mapped here, so it fits this screen.');
+  if (v.hdr && !canTm) notes.push('HDR pictures look pale here: this ffmpeg build has no zscale filter to show them properly.');
+  if (cmpJob === job) cmpJob = null;
+  return { frames, w: size.w, h: size.h, label: used.label, start, len, sampleBytes, est, srcBytes: item.probe.size, score, notes, toSdr: !!plan.toSdr };
+}
+
 function previewFor(item, s) {
   if (!item || !item.probe) return { error: 'Add a file to see the command.' };
   const plan = B.buildPlan(item, Object.assign({}, B.DEFAULTS, s), caps);
@@ -835,6 +914,9 @@ function wireIpc() {
     return r.canceled ? null : r.filePaths[0];
   });
   ipcMain.handle('preview', (_e, item, s) => previewFor(item, s));
+  ipcMain.handle('compare', (_e, item, s, opts) => comparePreview(item, s, opts));
+  ipcMain.handle('compare-close', () => clearCompare());
+  ipcMain.handle('compare-play', () => { try { const f = fs.readdirSync(cmpDir()).find((n) => /^sample\./.test(n)); if (f) shell.openPath(path.join(cmpDir(), f)); } catch {} });
   ipcMain.handle('undo', () => undoReplace());
   ipcMain.handle('ff-check', async () => { const r = await checkFfmpegUpdate(false); return r; });
   ipcMain.handle('ff-upgrade', async () => runFfmpegUpgrade(null, false));
@@ -852,6 +934,7 @@ function wireIpc() {
     startWatch(r.filePaths[0]); watchReplaceOk = replaceMode; return { dir: watchDir };
   });
   ipcMain.handle('start', (_e, items, s, auto) => {
+    cancelCompare();
     if (busy || queue.length || running.size || ffMissing || swapping) return false;
     if (s && s.outMode === 'replace' && s.mode !== 'audio' && !process.env.FRAMEFORGE_SELFTEST && !(auto && watchReplaceOk && watcher)) {
       const c = dialog.showMessageBoxSync(win, { type: 'warning', buttons: ['Cancel', 'Overwrite originals'], defaultId: 0, cancelId: 0,
@@ -891,11 +974,17 @@ else {
   app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
   app.whenReady().then(() => {
     FFMPEG = findBin('ffmpeg'); FFPROBE = findBin('ffprobe');
+    // preview pictures: only src-N.png / out-N.png from this run's own temporary folder
+    protocol.handle('ffprev', (req) => {
+      const name = path.basename(decodeURIComponent(new URL(req.url).pathname));
+      if (!/^(src|out)-\d\.png$/.test(name)) return new Response('', { status: 404 });
+      return net.fetch(pathToFileURL(path.join(cmpDir(), name)).toString());
+    });
     loadSettings(); wireIpc(); createWindow();
     log(`start ${APP_VERSION} ffmpeg=${FFMPEG}`);
     capsPromise = detectHardware();
     if (process.env.FRAMEFORGE_WATCH) setTimeout(() => startWatch(process.env.FRAMEFORGE_WATCH), 1500); // tests only
     if (process.env.FRAMEFORGE_SELFTEST) require('./selftest')(win, app);
   });
-  app.on('window-all-closed', () => { if (upgradeAbort) { try { upgradeAbort.abort(); } catch {} } cancelAll(); stopWatch(); app.quit(); });
+  app.on('window-all-closed', () => { if (upgradeAbort) { try { upgradeAbort.abort(); } catch {} } cancelAll(); stopWatch(); clearCompare(); app.quit(); });
 }
