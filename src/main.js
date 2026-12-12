@@ -9,11 +9,46 @@ const B = require('./builder');
 const { parseProbe, FRAME_SIDE_ARGS, needsFrameSide, applyFrameSide } = require('./probe');
 const U = require('./updater');
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 const MEDIA_EXT = new Set(('mp4 m4v mov mkv webm avi wmv flv ts m2ts mts mpg mpeg vob 3gp ogv mxf f4v divx asf dv ' +
   'mp3 m4a aac flac wav ogg opus wma ac3 eac3 dts mka aiff aif').split(' '));
 const isWin = process.platform === 'win32';
 const exe = (n) => (isWin ? n + '.exe' : n);
+
+// ---------- portable ----------
+// Everything FrameForge writes (settings, presets, log, undo list, ffmpeg upgrades, browser cache, temporary
+// samples and previews) lives in a "data" folder next to FrameForge.exe, so the app never writes to
+// %APPDATA%, %LOCALAPPDATA% or %TEMP%. Only if that folder cannot be written (e.g. Program Files) does it use
+// the normal Windows locations. Converted files and originals still go where the user chose.
+const PORTABLE = (() => {
+  const root = process.env.FRAMEFORGE_DATA || (app.isPackaged ? path.join(path.dirname(process.execPath), 'data') : null);
+  if (!root) return null;
+  try {
+    fs.mkdirSync(root, { recursive: true });
+    const probe = path.join(root, '.write-test'); fs.writeFileSync(probe, ''); fs.unlinkSync(probe);
+  } catch { return null; }
+  // first portable start after an older version: take over its settings and undo list (read only, nothing is deleted)
+  const migrated = [];
+  try {
+    const old = app.getPath('userData');
+    if (path.resolve(old) !== path.resolve(root)) for (const n of ['settings.json', 'last-replace.json']) {
+      const from = path.join(old, n), to = path.join(root, n);
+      if (fs.existsSync(from) && !fs.existsSync(to)) { fs.copyFileSync(from, to); migrated.push(n); }
+    }
+  } catch {}
+  const sub = (n) => { const d = path.join(root, n); try { fs.mkdirSync(d, { recursive: true }); } catch {} return d; };
+  app.setPath('userData', root);
+  app.setPath('sessionData', sub('browser'));
+  app.setPath('crashDumps', sub('crashes'));
+  app.setPath('logs', sub('logs'));
+  const tmp = sub('temp');
+  try { for (const n of fs.readdirSync(tmp)) fs.rmSync(path.join(tmp, n), { recursive: true, force: true }); } catch {} // leftovers from a crash
+  app.setPath('temp', tmp);
+  process.env.TEMP = process.env.TMP = process.env.TMPDIR = tmp; // ffmpeg, PowerShell and Chromium helpers too
+  return { root, tmp, migrated };
+})();
+// temporary samples, previews and ffmpeg downloads
+const tempDir = () => (PORTABLE ? PORTABLE.tmp : path.join(app.getPath('userData'), 'temp'));
 
 let win = null;
 let settings = null;
@@ -273,7 +308,7 @@ async function findQuality(job, item, s, lane) {
   const srcVideoBytes = full.srcKbps ? full.srcKbps * 125 * dur : 0;
   let hw = null, label = null, q = null, range = null, prevQ = null, prevScore = null, pendingScore = null;
   const tried = new Map(), sizes = new Map(), offs = [];
-  const tmp = path.join(os.tmpdir(), `ff-sample-${process.pid}-${job.id}`);
+  const tmp = path.join(tempDir(), `ff-sample-${process.pid}-${job.id}`);
   const scoreSample = async (k, out, plan, allowFallback) => {
     try {
       if (cancelled || job.cancel) return null;
@@ -564,6 +599,7 @@ async function runFfmpegUpgrade(releaseInfo, isAuto, opts) {
     if (!targetDir) throw new Error('No writable folder available to install ffmpeg.');
     log(`ffmpeg ${mode} start (${isAuto ? 'auto' : 'manual'}): ${cur || (isInstall ? 'missing' : 'unknown')} -> ${rel.latest} into ${targetDir}`);
     const res = await U.upgradeFfmpeg({
+      tmpRoot: tempDir(),
       release: rel,
       targetDir,
       fetchFn: ffFetch,
@@ -793,7 +829,7 @@ function cancelAll() {
 // ---------- IPC ----------
 // ---------- before / after preview ----------
 // Encodes a few seconds with the current settings and returns matching still frames of source and result.
-const cmpDir = () => path.join(os.tmpdir(), 'frameforge-preview-' + process.pid);
+const cmpDir = () => path.join(tempDir(), 'frameforge-preview-' + process.pid);
 let cmpJob = null, cmpSeq = 0;
 function cancelCompare() { if (cmpJob) { cmpJob.cancel = true; try { if (cmpJob.child) cmpJob.child.kill(); } catch {} cmpJob = null; } }
 function clearCompare() { cancelCompare(); try { fs.rmSync(cmpDir(), { recursive: true, force: true }); } catch {} }
@@ -984,10 +1020,11 @@ else {
       return net.fetch(pathToFileURL(path.join(cmpDir(), name)).toString());
     });
     loadSettings(); wireIpc(); createWindow();
-    log(`start ${APP_VERSION} ffmpeg=${FFMPEG}`);
+    log(`start ${APP_VERSION} ffmpeg=${FFMPEG} data=${app.getPath('userData')}${PORTABLE ? ' (portable)' : ' (not portable: the folder next to FrameForge.exe cannot be written)'}${PORTABLE && PORTABLE.migrated.length ? ' took over ' + PORTABLE.migrated.join(', ') + ' from the old settings folder' : ''}`);
+    try { fs.mkdirSync(tempDir(), { recursive: true }); } catch {}
     capsPromise = detectHardware();
     if (process.env.FRAMEFORGE_WATCH) setTimeout(() => startWatch(process.env.FRAMEFORGE_WATCH), 1500); // tests only
     if (process.env.FRAMEFORGE_SELFTEST) require('./selftest')(win, app);
   });
-  app.on('window-all-closed', () => { if (upgradeAbort) { try { upgradeAbort.abort(); } catch {} } cancelAll(); stopWatch(); clearCompare(); app.quit(); });
+  app.on('window-all-closed', () => { if (upgradeAbort) { try { upgradeAbort.abort(); } catch {} } cancelAll(); stopWatch(); clearCompare(); try { fs.rmSync(tempDir(), { recursive: true, force: true }); } catch {} app.quit(); });
 }

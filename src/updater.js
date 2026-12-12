@@ -329,11 +329,13 @@ async function upgradeFfmpeg({
   signal,
   env = process.env,
   platform = process.platform,
+  tmpRoot = os.tmpdir(),
 } = {}) {
   if (!targetDir) throw new Error('No writable folder available for ffmpeg.');
   const rel = release || await fetchLatestRelease({ fetchFn, env, signal });
   const version = rel.latest;
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-upgrade-'));
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(tmpRoot, 'ff-upgrade-'));
   const zipPath = path.join(tmpDir, 'ffmpeg.zip');
   const stageDir = path.join(tmpDir, 'stage');
   try {
