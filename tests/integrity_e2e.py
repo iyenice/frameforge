@@ -168,4 +168,23 @@ if os.path.exists(S + '/dvdsub.mkv'):
     check('to MKV the subtitles fit: converted, subtitles kept', pr and any(x['codec_type'] == 'subtitle' for x in pr['streams']), out)
 else: print('  (skipped: no dvdsub.mkv sample)')
 
+print('11. result damaged at the start, middle or end: the original must stay')
+for where in ('begin', 'mid', 'end'):
+    D, (f,) = setup('corrupt-' + where, [(S + '/h264_1080.mp4', 'clip.mov')]); h0 = sha(f)
+    rc, res = app('corrupt-' + where, [{"set": dict(OVER, container='mp4'), "add": [f]}, {"start": True, "name": "run"}], env={'FRAMEFORGE_FAULT': 'corrupt-' + where})
+    it = items(res, 'run')
+    check(f'{where}: original unchanged and no result placed', sha(f) == h0 and not os.path.exists(D + '/media/clip.mp4'), glob.glob(D + '/media/**', recursive=True))
+    check(f'{where}: the row says the result did not play back cleanly', it and 'cleanly' in str(it[0].get('kept') or ''), it and it[0].get('kept'))
+    check(f'{where}: no partial file and no Undo entry', not leftovers(D + '/media') and undo_entries(D) <= 0)
+
+print('12. recovery on the next start leaves an unreadable record aside and touches nothing')
+D, (f,) = setup('badjournal', [(S + '/h264_1080.mp4', 'clip.mp4')]); h0 = sha(f)
+os.makedirs(D + '/ud', exist_ok=True); stray = D + '/media/~ff-1-1.mp4'; shutil.copy(f, stray)
+open(D + '/ud/in-progress.json', 'w').write('{"replace":[{"orig')
+rc, res = app('badjournal', [{"js": "document.querySelector('#summary').textContent", "name": "start"}])
+check('files untouched', sha(f) == h0 and os.path.exists(stray))
+check('record kept aside', glob.glob(D + '/ud/in-progress.unreadable-*.json') and not os.path.exists(D + '/ud/in-progress.json'))
+st = [x for x in (res or {}).get('steps', []) if x.get('name') == 'start']
+check('the user is told', st and 'could not' in str(st[0].get('summary')).lower(), st and st[0].get('summary'))
+
 print(f'{ok} passed, {bad} failed'); sys.exit(1 if bad else 0)

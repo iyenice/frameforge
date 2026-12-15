@@ -33,7 +33,8 @@ const PORTABLE = (() => {
   const migrated = [];
   try {
     const old = app.getPath('userData');
-    if (path.resolve(old) !== path.resolve(root)) for (const n of ['settings.json', 'last-replace.json']) {
+    // not for an explicitly chosen data folder (tests, a second copy): it must start empty, never with the real Undo list
+    if (!process.env.FRAMEFORGE_DATA && path.resolve(old) !== path.resolve(root)) for (const n of ['settings.json', 'last-replace.json']) {
       const from = path.join(old, n), to = path.join(root, n);
       if (fs.existsSync(from) && !fs.existsSync(to)) { fs.copyFileSync(from, to); migrated.push(n); }
     }
@@ -238,56 +239,32 @@ function outputPath(item, s, ext) {
 let watchReplaceOk = false;
 let queue = [], running = new Set(), busy = false, cancelled = false, blocker = null, activeSettings = null, activeWorkers = 1, capsPromise = null;
 let replaceBatchReset = false;
-const tmpOutputs = new Set(); let placing = 0; // partial results next to the user's files; overwrite steps in progress
+const tmpOutputs = new Map(); let placing = 0; // partial results next to the user's files; overwrite steps in progress
 
 // ---------- crash safety ----------
 // in-progress.json lists partial results being written and overwrites being carried out. Normally it is empty and
 // removed; after a crash or power cut, the next start uses it to remove partial files and to finish or roll back
-// an overwrite that was cut off half-way, so an original is never left missing without its replacement and Undo.
+// an overwrite cut off half-way. Rules: only files this app created are ever deleted (listed here, temp name,
+// plain file, written after the job started); a file is only deleted once another valid copy is known to exist;
+// what cannot be settled now (drive missing, original not found) stays listed and is tried again next start.
 const journalFile = () => path.join(userDir(), 'in-progress.json');
 const journal = { tmp: [], replace: [] };
+let leftoverTmp = []; // partial files on a drive that was missing at start-up
 function saveJournal() {
-  journal.tmp = [...tmpOutputs];
+  journal.tmp = [...tmpOutputs].map(([f, since]) => ({ path: f, since })).concat(leftoverTmp);
   try {
     if (!journal.tmp.length && !journal.replace.length) { fs.rmSync(journalFile(), { force: true }); return; }
-    const t = journalFile() + '.tmp'; fs.writeFileSync(t, JSON.stringify(journal)); fs.renameSync(t, journalFile());
+    writeAtomic(journalFile(), JSON.stringify(journal));
   } catch (e) { log('journal save failed: ' + e.message); }
 }
-const isPartial = (f) => /^~ff-\d+-[\w-]+\.\w+$/.test(path.basename(String(f || '')));
-const sizeOf = (f) => { try { return fs.statSync(f).size; } catch { return -1; } };
+const { lst, ownTemp, writeAtomic, recoverInterrupted: recoverJournal } = require('./recovery');
 function recoverInterrupted() {
-  let j; try { j = JSON.parse(fs.readFileSync(journalFile(), 'utf8')); } catch { return []; }
-  const done = [];
   loadUndo();
-  for (const r of Array.isArray(j.replace) ? j.replace : []) {
-    try {
-      const sameName = r.final.toLowerCase() === r.original.toLowerCase();
-      const tmpThere = isPartial(r.tmp) && fs.existsSync(r.tmp);
-      // the original still in its place: the overwrite never started; just drop the unused result
-      const originalUntouched = sameName ? tmpThere && fs.existsSync(r.original) : fs.existsSync(r.original);
-      if (originalUntouched) { if (tmpThere) fs.unlinkSync(r.tmp); log('recovery: overwrite of ' + r.original + ' had not started; original kept'); continue; }
-      const folderCopy = path.join(path.dirname(r.original), 'FrameForge originals', path.basename(r.original));
-      const where = r.where || (fs.existsSync(folderCopy) ? 'folder' : 'bin');
-      const backup = r.backup || (where === 'folder' ? folderCopy : undefined);
-      if (tmpThere && !fs.existsSync(r.final)) fs.renameSync(r.tmp, r.final); // the result was checked before the original was moved
-      if (sizeOf(r.final) === r.size) {
-        if (!undoLog.entries.some((e) => e.placed === r.final && e.at === r.at)) undoLog.entries.push({ original: r.original, placed: r.final, size: r.size, at: r.at, where, ...(backup ? { backup } : {}) });
-        log('recovery: finished interrupted overwrite of ' + r.original + ' -> ' + r.final);
-        done.push(path.basename(r.original));
-      } else {
-        // no usable result: put the original back
-        const src = where === 'folder' ? (fs.existsSync(backup) ? { data: backup } : null) : recycleFind(r.original, r.at);
-        if (src && !fs.existsSync(r.original)) { fs.renameSync(src.data, r.original); if (src.info) { try { fs.unlinkSync(src.info); } catch {} } log('recovery: restored original ' + r.original); }
-        else log('recovery: could not settle interrupted overwrite of ' + r.original);
-      }
-    } catch (e) { log('recovery failed for ' + (r && r.original) + ': ' + e.message); }
-  }
-  for (const f of Array.isArray(j.tmp) ? j.tmp : []) { if (isPartial(f)) { try { fs.unlinkSync(f); log('recovery: removed unfinished ' + f); } catch {} } }
-  saveUndo();
-  try { fs.rmSync(journalFile(), { force: true }); } catch {}
-  return done;
+  const r = recoverJournal(journalFile(), { undo: undoLog, saveUndo, recycleFind: (...a) => require('./recycle').recycleFind(...a), log });
+  journal.replace = r.keep; leftoverTmp = r.leftTmp;
+  return { done: r.done, open: r.open };
 }
-let recovered = [];
+let recovered = { done: [], open: [] };
 const pathStats = {}; // attempt label -> { ok, fail } for this session
 
 function runAttempt(job, attempt, tmpOut, duration, rawArgs, silent) {
@@ -509,7 +486,46 @@ function lostSubs(item, s, plan) {
 }
 // Replace mode: check the result, move the original out of the way (Recycle Bin, or a
 // "FrameForge originals" folder where there is no bin, e.g. a NAS share), then take its place.
-async function replaceOriginal(item, s, plan, tmpOut, finalOut, size) {
+// Before an original is replaced, the result must stand on its own: every planned track present with the source's
+// language and forced flag, each sound track running as long as the picture, and every video and audio frame
+// decoding without a single error. Only a full decode finds damage in the middle of a file (MP4 has no checksums);
+// it costs roughly the time of playing the file at high speed and is done only for overwrites.
+async function checkResult(item, plan, tmpOut, pr, job) {
+  const fault = process.env.FRAMEFORGE_FAULT || '';
+  if (/^corrupt-(begin|mid|end)$/.test(fault)) { // tests only: damage the result before it is checked
+    const n = fs.statSync(tmpOut).size, at = { begin: 0.02, mid: 0.5, end: 0.97 }[fault.slice(8)];
+    const fd = fs.openSync(tmpOut, 'r+'); fs.writeSync(fd, require('crypto').randomBytes(65536), 0, 65536, Math.floor(n * at)); fs.closeSync(fd);
+  }
+  const args = (plan.attempts[0] && plan.attempts[0].args) || [];
+  const mapped = (kind) => args.filter((a) => new RegExp('^0:' + kind + ':\\d+$').test(a)).map((a) => Number(a.split(':')[2]));
+  const same = (src, out, what) => {
+    for (let k = 0; k < src.length && k < out.length; k++) {
+      const a = src[k], b = out[k]; if (!a || !b) continue;
+      if (a.lang && a.lang !== 'und' && b.lang !== a.lang) return `${what} ${k + 1} lost its language (${a.lang})`;
+      if (a.forced && !b.forced) return `${what} ${k + 1} lost its forced flag`;
+    }
+    return '';
+  };
+  const aSrc = mapped('a').map((i) => item.probe.audio[i]), sSrc = mapped('s').map((i) => item.probe.subs[i]);
+  const m = same(aSrc, pr.audio, 'sound track') || same(sSrc, pr.subs, 'subtitle track');
+  if (m) return 'the result is different: ' + m;
+  if (pr.video && pr.duration) for (const a of pr.audio) {
+    if (a.dur && Math.abs(a.start + a.dur - pr.duration) > Math.max(0.5, pr.duration * 0.01)) return 'a sound track in the result does not run to the end of the picture';
+  }
+  if (job) send('job', { id: job.id, state: 'running', pct: 100, label: 'Checking the result before replacing the original' });
+  // stoppable like a conversion: Stop or closing the app ends the check and keeps the original
+  const t = await new Promise((resolve) => {
+    const child = spawn(FFMPEG, ['-v', 'error', '-nostdin', '-i', tmpOut, ...(pr.video ? ['-map', '0:v:0'] : []), ...(pr.audio.length ? ['-map', '0:a'] : []), '-f', 'null', '-'], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    running.add(child); let err = '';
+    child.stderr.on('data', (d) => { if (err.length < 65536) err += d; });
+    const done = (ok) => { running.delete(child); resolve({ ok, stderr: err }); };
+    child.on('error', () => done(false)); child.on('close', (code) => done(code === 0));
+  });
+  if (cancelled || (job && job.cancel)) return 'the conversion was stopped before the original was replaced';
+  if (!t.ok || t.stderr.trim()) { log('result check failed for ' + tmpOut + ': ' + t.stderr.trim().split(/\r?\n/).slice(0, 3).join(' | ')); return 'the result did not play back cleanly from start to end'; }
+  return '';
+}
+async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
   const drop = (why) => { try { fs.unlinkSync(tmpOut); } catch {} return { kept: why }; };
   if (s.mode === 'video' && item.probe.size && size >= item.probe.size) return drop('the result was not smaller');
   const pr = await probeFile(tmpOut);
@@ -521,10 +537,10 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size) {
   if (pr.subs.length < subs.planned) return drop('the result is missing subtitle tracks');
   const wantAudio = ((plan.attempts[0] && plan.attempts[0].args) || []).filter((a) => /^0:a:\d+$/.test(a)).length;
   if (pr.audio.length < wantAudio) return drop(`the result is missing sound (${pr.audio.length} of ${wantAudio} audio tracks)`);
-  // the end of the file must decode: catches a result cut short or damaged at the end
-  if (pr.video) { const t = await run(FFMPEG, ['-v', 'error', '-nostdin', '-sseof', '-3', '-i', tmpOut, '-map', '0:v:0', '-f', 'null', '-'], 120000); if (!t.ok || t.stderr.trim()) return drop('the end of the result could not be read'); }
+  const bad = await checkResult(item, plan, tmpOut, pr, job);
+  if (bad) return drop(bad);
   let note = null; const rec = { original: item.path, placed: finalOut, size, at: Date.now(), where: 'bin' };
-  const jr = { original: item.path, tmp: tmpOut, final: finalOut, size, at: rec.at };
+  const jr = { original: item.path, tmp: tmpOut, tmpSince: tmpOutputs.get(tmpOut) || 0, final: finalOut, size, at: rec.at };
   journal.replace.push(jr); saveJournal();
   const settle = () => { const i = journal.replace.indexOf(jr); if (i >= 0) journal.replace.splice(i, 1); saveJournal(); };
   const fault = (at) => { if (process.env.FRAMEFORGE_FAULT === at) process.kill(process.pid, 'SIGKILL'); }; // tests only: simulate a hard crash here
@@ -825,8 +841,10 @@ async function runJob(job, lane) {
   }
   const finalOut = outputPath(item, s, plan.ext);
   reserved.add(finalOut.toLowerCase());
-  const tmpOut = path.join(path.dirname(finalOut), `~ff-${process.pid}-${job.id}.${plan.ext}`);
-  tmpOutputs.add(tmpOut); saveJournal();
+  // a name nobody uses yet: never let ffmpeg write over an existing file
+  let tmpOut = path.join(path.dirname(finalOut), `~ff-${process.pid}-${job.id}.${plan.ext}`);
+  for (let k = 1; lst(tmpOut) && k < 100; k++) tmpOut = path.join(path.dirname(finalOut), `~ff-${process.pid}-${job.id}-${k}.${plan.ext}`);
+  tmpOutputs.set(tmpOut, Date.now()); saveJournal();
   const t0 = Date.now(); let lastErr = '', fellBack = [];
   const attempts = auto && auto.label
     ? [...plan.attempts.filter((a) => a.label === auto.label), ...plan.attempts.filter((a) => a.label !== auto.label)]
@@ -857,7 +875,7 @@ async function runJob(job, lane) {
         placing++;
         try {
           if (isReplace(s)) {
-            const res = await replaceOriginal(item, s, plan, tmpOut, finalOut, size);
+            const res = await replaceOriginal(item, s, plan, tmpOut, finalOut, size, job);
             if (res.kept) { kept = res.kept; placed = item.path; } else placed = res.out;
             if (res.note) placeNote = res.note;
           } else await moveFile(tmpOut, finalOut);
@@ -1160,7 +1178,9 @@ else {
     cancelAll(); stopWatch(); clearCompare();
     const t0 = Date.now();
     while ((running.size || placing) && Date.now() - t0 < 15000) await new Promise((r) => setTimeout(r, 100));
-    for (const f of tmpOutputs) { try { fs.unlinkSync(f); log('removed unfinished ' + f); } catch {} }
+    // a result whose original was already moved away may be the only copy: leave it for recovery at next start
+    const inPlace = new Set(journal.replace.map((r) => r.tmp));
+    for (const f of tmpOutputs.keys()) { if (inPlace.has(f)) { log('left for recovery: ' + f); continue; } try { fs.unlinkSync(f); log('removed unfinished ' + f); } catch {} }
     try { fs.rmSync(tempDir(), { recursive: true, force: true }); } catch {}
     app.quit();
   });

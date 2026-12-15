@@ -1,0 +1,169 @@
+'use strict';
+// Crash-recovery matrix on real files (node tests/recovery.test.js). Each case builds the state a crash at that point
+// leaves behind, runs recovery (often twice) and checks files, hashes, the in-progress record and Undo entries.
+const fs = require('fs'), path = require('path'), os = require('os'), crypto = require('crypto'), assert = require('assert');
+const R = require('../src/recovery');
+let pass = 0, fail = 0;
+const t = (name, fn) => { try { fn(); pass++; console.log('  ok  ' + name); } catch (e) { fail++; console.log('FAIL  ' + name + '\n      ' + (e.stack || e).toString().split('\n').slice(0, 3).join('\n      ')); } };
+const sha = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-recovery-'));
+let n = 0;
+function world() {
+  const d = path.join(ROOT, 'c' + (++n)); const media = path.join(d, 'media'), bin = path.join(d, 'bin'), data = path.join(d, 'data');
+  for (const x of [media, bin, data]) fs.mkdirSync(x, { recursive: true });
+  const w = { d, media, bin, data, journal: path.join(data, 'in-progress.json'), undo: { entries: [] }, saved: 0, logs: [] };
+  w.ctx = { undo: w.undo, saveUndo: () => { w.saved++; }, log: (m) => w.logs.push(m),
+    recycleFind: (orig) => { const f = path.join(bin, path.basename(orig)); return fs.existsSync(f) ? { data: f, info: null } : null; } };
+  w.file = (name, text, ageMs) => { const f = path.join(media, name); fs.writeFileSync(f, text); if (ageMs) { const tm = new Date(Date.now() - ageMs); fs.utimesSync(f, tm, tm); } return f; };
+  w.rec = (r) => fs.writeFileSync(w.journal, JSON.stringify(r));
+  w.run = (extra) => R.recoverInterrupted(w.journal, Object.assign({}, w.ctx, extra || {}));
+  w.left = () => fs.existsSync(w.journal) ? JSON.parse(fs.readFileSync(w.journal, 'utf8')) : null;
+  return w;
+}
+const ORIG = 'original video bytes ......................................'; // longer than any result below
+const RESULT = 'checked result';
+const since = () => Date.now() - 60000;
+
+console.log('crash points during an overwrite');
+t('crash before the overwrite was recorded: partial result removed, original kept, nothing else', () => {
+  const w = world(); const o = w.file('a.mov', ORIG); const tmp = w.file('~ff-1-1.mp4', 'partial');
+  w.rec({ tmp: [{ path: tmp, since: since() }], replace: [] });
+  const r = w.run();
+  assert(!fs.existsSync(tmp)); assert.strictEqual(fs.readFileSync(o, 'utf8'), ORIG); assert.strictEqual(w.left(), null); assert.strictEqual(w.undo.entries.length, 0); assert.deepStrictEqual(r.done, []);
+});
+t('crash while the record was being written (half-written .tmp, previous record intact): same as above', () => {
+  const w = world(); const o = w.file('a.mov', ORIG); const tmp = w.file('~ff-1-1.mp4', 'partial');
+  w.rec({ tmp: [{ path: tmp, since: since() }], replace: [] }); fs.writeFileSync(w.journal + '.tmp', '{"tmp":[{"pa');
+  w.run();
+  assert.strictEqual(fs.readFileSync(o, 'utf8'), ORIG); assert(!fs.existsSync(tmp)); assert.strictEqual(w.left(), null);
+});
+t('crash after recording, before the original moved: result dropped, original kept, no Undo', () => {
+  const w = world(); const o = w.file('a.mov', ORIG); const tmp = w.file('~ff-1-1.mp4', RESULT); const fin = path.join(w.media, 'a.mp4');
+  w.rec({ tmp: [{ path: tmp, since: since() }], replace: [{ original: o, tmp, tmpSince: since(), final: fin, size: RESULT.length, at: Date.now() }] });
+  w.run();
+  assert.strictEqual(fs.readFileSync(o, 'utf8'), ORIG); assert(!fs.existsSync(tmp)); assert(!fs.existsSync(fin)); assert.strictEqual(w.undo.entries.length, 0); assert.strictEqual(w.left(), null);
+});
+t('same file name (MP4 to MP4), crash before the original moved: original kept', () => {
+  const w = world(); const o = w.file('a.mp4', ORIG); const tmp = w.file('~ff-1-1.mp4', RESULT);
+  w.rec({ tmp: [], replace: [{ original: o, tmp, tmpSince: since(), final: o, size: RESULT.length, at: Date.now() }] });
+  w.run();
+  assert.strictEqual(fs.readFileSync(o, 'utf8'), ORIG); assert(!fs.existsSync(tmp)); assert.strictEqual(w.undo.entries.length, 0);
+});
+for (const route of ['bin', 'folder']) t(`crash after the original moved (${route}): result put in place, Undo recorded; second run changes nothing`, () => {
+  const w = world(); const o = path.join(w.media, 'a.mov'); const tmp = w.file('~ff-1-1.mp4', RESULT); const fin = path.join(w.media, 'a.mp4'); const at = Date.now();
+  let backup;
+  if (route === 'bin') fs.writeFileSync(path.join(w.bin, 'a.mov'), ORIG);
+  else { fs.mkdirSync(path.join(w.media, 'FrameForge originals')); backup = path.join(w.media, 'FrameForge originals', 'a.mov'); fs.writeFileSync(backup, ORIG); }
+  w.rec({ tmp: [{ path: tmp, since: since() }], replace: [{ original: o, tmp, tmpSince: since(), final: fin, size: RESULT.length, at }] }); // where not yet recorded
+  const r = w.run();
+  assert.strictEqual(fs.readFileSync(fin, 'utf8'), RESULT); assert(!fs.existsSync(tmp)); assert.deepStrictEqual(r.done, ['a.mov']);
+  assert.strictEqual(w.undo.entries.length, 1); assert.strictEqual(w.undo.entries[0].where, route); if (backup) assert.strictEqual(w.undo.entries[0].backup, backup);
+  assert.strictEqual(w.left(), null);
+  w.rec({ tmp: [{ path: tmp, since: since() }], replace: [{ original: o, tmp, tmpSince: since(), final: fin, size: RESULT.length, at }] }); // record survived (crash before it was removed)
+  w.run(); w.run();
+  assert.strictEqual(w.undo.entries.length, 1); assert.strictEqual(fs.readFileSync(fin, 'utf8'), RESULT);
+});
+t('crash after the result was placed, before Undo was written: Undo recorded once, files untouched', () => {
+  const w = world(); const o = path.join(w.media, 'a.mov'); const fin = w.file('a.mp4', RESULT); const tmp = path.join(w.media, '~ff-1-1.mp4'); fs.writeFileSync(path.join(w.bin, 'a.mov'), ORIG); const at = Date.now();
+  w.rec({ tmp: [], replace: [{ original: o, tmp, tmpSince: since(), final: fin, size: RESULT.length, at, where: 'bin' }] });
+  w.run(); w.run();
+  assert.strictEqual(w.undo.entries.length, 1); assert.strictEqual(fs.readFileSync(fin, 'utf8'), RESULT); assert.strictEqual(fs.readFileSync(path.join(w.bin, 'a.mov'), 'utf8'), ORIG);
+});
+t('same file name, crash after the result was placed: Undo recorded', () => {
+  const w = world(); const o = w.file('a.mp4', RESULT); fs.writeFileSync(path.join(w.bin, 'a.mp4'), ORIG);
+  w.rec({ tmp: [], replace: [{ original: o, tmp: path.join(w.media, '~ff-1-1.mp4'), tmpSince: since(), final: o, size: RESULT.length, at: Date.now() }] });
+  w.run();
+  assert.strictEqual(w.undo.entries.length, 1); assert.strictEqual(fs.readFileSync(o, 'utf8'), RESULT);
+});
+t('crash during recovery itself (after the first of two): next start finishes the rest, nothing twice', () => {
+  const w = world(); const at = Date.now(); const recs = [];
+  for (const k of [1, 2]) { fs.writeFileSync(path.join(w.bin, `v${k}.mov`), ORIG); const tmp = w.file(`~ff-1-${k}.mp4`, RESULT); recs.push({ original: path.join(w.media, `v${k}.mov`), tmp, tmpSince: since(), final: path.join(w.media, `v${k}.mp4`), size: RESULT.length, at: at + k }); }
+  w.rec({ tmp: recs.map((r) => ({ path: r.tmp, since: since() })), replace: recs });
+  assert.throws(() => w.run({ faultAfterEntry: 0 }));
+  assert.strictEqual(w.left().replace.length, 1, 'record keeps only the unfinished one');
+  w.run();
+  for (const k of [1, 2]) assert.strictEqual(fs.readFileSync(path.join(w.media, `v${k}.mp4`), 'utf8'), RESULT);
+  assert.strictEqual(w.undo.entries.length, 2); assert.strictEqual(w.left(), null);
+});
+t('unreadable record: kept aside, reported, no file touched', () => {
+  const w = world(); const o = w.file('a.mov', ORIG); const tmp = w.file('~ff-1-1.mp4', RESULT);
+  fs.writeFileSync(w.journal, '{"replace":[{"original":');
+  const r = w.run();
+  assert.strictEqual(fs.readFileSync(o, 'utf8'), ORIG); assert(fs.existsSync(tmp)); assert(!fs.existsSync(w.journal));
+  assert.strictEqual(fs.readdirSync(w.data).filter((f) => /unreadable/.test(f)).length, 1); assert(r.open.length === 1);
+});
+
+console.log('missing or changed files');
+t('temp result missing and nothing placed: original brought back from the bin', () => {
+  const w = world(); const o = path.join(w.media, 'a.mov'); fs.writeFileSync(path.join(w.bin, 'a.mov'), ORIG);
+  w.rec({ tmp: [], replace: [{ original: o, tmp: path.join(w.media, '~ff-1-1.mp4'), tmpSince: since(), final: path.join(w.media, 'a.mp4'), size: RESULT.length, at: Date.now() }] });
+  w.run();
+  assert.strictEqual(fs.readFileSync(o, 'utf8'), ORIG); assert.strictEqual(w.undo.entries.length, 0); assert.strictEqual(w.left(), null);
+});
+t('original nowhere, no result (Recycle Bin emptied / failed): kept open, nothing deleted, retried next start', () => {
+  const w = world(); const o = path.join(w.media, 'a.mov'); const other = w.file('keep me.txt', 'user');
+  const rec = { original: o, tmp: path.join(w.media, '~ff-1-1.mp4'), tmpSince: since(), final: path.join(w.media, 'a.mp4'), size: RESULT.length, at: Date.now() };
+  w.rec({ tmp: [], replace: [rec] });
+  const r1 = w.run(); const r2 = w.run();
+  assert.deepStrictEqual(r1.open, ['a.mov']); assert.deepStrictEqual(r2.open, ['a.mov']); assert.strictEqual(w.left().replace.length, 1); assert(fs.existsSync(other));
+});
+t('destination taken by another file meanwhile, result still in temp, original gone for good: result kept under a free name (never deleted)', () => {
+  const w = world(); const o = path.join(w.media, 'a.mov'); const fin = w.file('a.mp4', 'somebody else'); const tmp = w.file('~ff-1-1.mp4', RESULT); const h = sha(tmp);
+  w.rec({ tmp: [{ path: tmp, since: since() }], replace: [{ original: o, tmp, tmpSince: since(), final: fin, size: RESULT.length, at: Date.now() }] });
+  w.run();
+  assert.strictEqual(fs.readFileSync(fin, 'utf8'), 'somebody else'); const alt = path.join(w.media, 'a (1).mp4');
+  assert(fs.existsSync(alt) && sha(alt) === h, 'the only copy survives'); assert.strictEqual(w.undo.entries[0].placed, alt);
+});
+t('destination changed by the user, temp gone: their file is left alone and the original comes back beside it', () => {
+  const w = world(); const o = path.join(w.media, 'a.mov'); const fin = w.file('a.mp4', 'edited by user, different size'); fs.writeFileSync(path.join(w.bin, 'a.mov'), ORIG);
+  w.rec({ tmp: [], replace: [{ original: o, tmp: path.join(w.media, '~ff-1-1.mp4'), tmpSince: since(), final: fin, size: RESULT.length, at: Date.now() }] });
+  w.run();
+  assert.strictEqual(fs.readFileSync(fin, 'utf8'), 'edited by user, different size'); assert.strictEqual(fs.readFileSync(o, 'utf8'), ORIG);
+});
+t('drive not connected: record and partial files kept for later; nothing else happens', () => {
+  const w = world(); const gone = path.join(w.d, 'E-drive', 'Videos');
+  const rec = { original: path.join(gone, 'a.mov'), tmp: path.join(gone, '~ff-1-1.mp4'), tmpSince: since(), final: path.join(gone, 'a.mp4'), size: 9, at: Date.now() };
+  w.rec({ tmp: [{ path: path.join(gone, '~ff-1-2.mp4'), since: since() }], replace: [rec] });
+  const r = w.run();
+  assert.deepStrictEqual(r.open, ['a.mov']); const left = w.left(); assert.strictEqual(left.replace.length, 1); assert.strictEqual(left.tmp.length, 1); assert.strictEqual(r.leftTmp.length, 1);
+  fs.mkdirSync(gone, { recursive: true }); fs.writeFileSync(path.join(w.bin, 'a.mov'), ORIG); // drive back, original was in the bin, no result
+  const r2 = w.run();
+  assert.strictEqual(fs.readFileSync(rec.original, 'utf8'), ORIG); assert.deepStrictEqual(r2.open, []); assert.strictEqual(w.left(), null);
+});
+
+console.log('only FrameForge temp files are ever removed');
+t('a user file with a temp-like name that is not in the record is never touched', () => {
+  const w = world(); const u = w.file('~ff-1234-1.mp4', 'user file'); w.rec({ tmp: [], replace: [] });
+  w.run(); assert(fs.existsSync(u));
+});
+t('a listed temp path that already held an older user file is not deleted', () => {
+  const w = world(); const u = w.file('~ff-1-1.mp4', 'user file', 3600e3);
+  w.rec({ tmp: [{ path: u, since: Date.now() - 1000 }], replace: [] }); w.run(); assert(fs.existsSync(u));
+});
+t('a listed temp path that is a symbolic link: neither link nor target is removed', () => {
+  const w = world(); const target = w.file('precious.mp4', 'precious'); const link = path.join(w.media, '~ff-1-1.mp4'); fs.symlinkSync(target, link);
+  w.rec({ tmp: [{ path: link, since: since() }], replace: [] }); w.run();
+  assert(fs.lstatSync(link).isSymbolicLink()); assert.strictEqual(fs.readFileSync(target, 'utf8'), 'precious');
+});
+t('a listed temp path that is a folder is left alone', () => {
+  const w = world(); const dir = path.join(w.media, '~ff-1-1.mp4'); fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, 'x'), 'y');
+  w.rec({ tmp: [{ path: dir, since: since() }], replace: [] }); w.run(); assert(fs.existsSync(path.join(dir, 'x')));
+});
+t('a listed path without the temp name is never deleted', () => {
+  const w = world(); const u = w.file('holiday.mp4', 'user'); w.rec({ tmp: [{ path: u, since: since() }], replace: [] }); w.run(); assert(fs.existsSync(u));
+});
+t('the temp file of an overwrite that is still open is kept (it may be the only copy)', () => {
+  const w = world(); const o = path.join(w.media, 'a.mov'); const fin = path.join(w.media, 'a.mp4'); const tmp = w.file('~ff-1-1.mp4', RESULT);
+  // result is only in temp; final missing; but rename fails because the folder is read-only? simulate "open" by a destination dir problem:
+  const rec = { original: o, tmp, tmpSince: since(), final: fin, size: RESULT.length, at: Date.now() };
+  w.rec({ tmp: [{ path: tmp, since: since() }], replace: [rec] });
+  const realRename = fs.renameSync; fs.renameSync = (a, b) => { if (a === tmp) throw new Error('EBUSY'); return realRename(a, b); };
+  try { w.run(); } finally { fs.renameSync = realRename; }
+  assert(fs.existsSync(tmp), 'temp kept'); assert.strictEqual(w.left().replace.length, 1);
+});
+t('odd records (wrong types, missing fields) are ignored without harm', () => {
+  const w = world(); const u = w.file('a.mov', ORIG);
+  w.rec({ tmp: [42, null, { path: 7 }, 'relative/~ff-1-1.mp4'], replace: [null, 5, { original: 3 }, { original: u }] });
+  w.run(); assert.strictEqual(fs.readFileSync(u, 'utf8'), ORIG);
+});
+console.log(`${pass} passed, ${fail} failed`); fs.rmSync(ROOT, { recursive: true, force: true }); process.exit(fail ? 1 : 0);

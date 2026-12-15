@@ -2,10 +2,13 @@
 // FrameForge Windows qualification. Runs with FrameForge's own exe as Node, so nothing has to be installed:
 //   put this folder next to FrameForge.exe and double-click qualify.cmd (or: set ELECTRON_RUN_AS_NODE=1 &
 //   FrameForge.exe qualify\qualify.js). It makes its own test videos, drives the real app, checks every result
-//   with ffprobe/ffmpeg and writes qualify-report.txt. It only works inside its own folder (qualify\work) and
-//   the Recycle Bin (one test file, restored by Undo). Results: PASS, FAIL, UNVERIFIED (hardware or setup absent).
+//   with ffprobe/ffmpeg and writes qualify-report.txt. Isolation: every app run uses its own data folder inside
+//   qualify\work (settings, Undo list, log, temp), so the user's FrameForge settings, Undo list and videos are never
+//   read or changed; test videos are made fresh in qualify\work. Outside it only the Recycle Bin is used (test files,
+//   put back by Undo). Safe to stop at any time: nothing outside qualify\work depends on the script finishing.
+//   Results: PASS, FAIL, UNVERIFIED (hardware or setup absent, or not testable here).
 const fs = require('fs'), path = require('path'), os = require('os'), crypto = require('crypto');
-const { spawnSync } = require('child_process');
+const { spawnSync, spawn } = require('child_process');
 
 const isWin = process.platform === 'win32';
 const HERE = __dirname;
@@ -15,8 +18,9 @@ const FF = process.env.QUALIFY_FFMPEG || path.join(APPDIR, 'ffmpeg', exe('ffmpeg
 const FP = process.env.QUALIFY_FFPROBE || path.join(APPDIR, 'ffmpeg', exe('ffprobe'));
 // how to start the app: the packaged FrameForge.exe, or (tests on Linux) a given command line
 const APPCMD = process.env.QUALIFY_APPCMD ? JSON.parse(process.env.QUALIFY_APPCMD) : [path.join(APPDIR, exe('FrameForge'))];
-const DATA = process.env.QUALIFY_DATA || path.join(APPDIR, 'data');
 const WORK = path.join(HERE, 'work', 'Ünïcødé Çalışma 動画 ' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-'));
+// the app's data folder for these runs: disposable, and inside a "Dropbox" folder so the sync-ignore marker is tested
+const DATA = process.env.QUALIFY_DATA || path.join(WORK, 'Dropbox', 'FrameForge data'); // override only for Linux dry runs (socket path length limit)
 const lines = []; const tally = { PASS: 0, FAIL: 0, UNVERIFIED: 0, INFO: 0 };
 function say(status, name, info) {
   tally[status]++;
@@ -44,13 +48,13 @@ let runNo = 0;
 function app(steps, env) {
   const cfgDir = path.join(WORK, 'run' + (++runNo)); fs.mkdirSync(cfgDir, { recursive: true });
   fs.writeFileSync(path.join(cfgDir, 'cfg.json'), JSON.stringify({ outDir: cfgDir, steps }));
-  const e = Object.assign({}, process.env, { FRAMEFORGE_SELFTEST: path.join(cfgDir, 'cfg.json') }, isWin ? {} : { FRAMEFORGE_NO_TRASH: '1' }, env || {}); // Undo reads only the Windows Recycle Bin
+  const e = Object.assign({}, process.env, { FRAMEFORGE_SELFTEST: path.join(cfgDir, 'cfg.json'), FRAMEFORGE_DATA: DATA }, isWin ? {} : { FRAMEFORGE_NO_TRASH: '1' }, env || {}); // Undo reads only the Windows Recycle Bin
   delete e.ELECTRON_RUN_AS_NODE;
   const t0 = Date.now();
   const r = run(APPCMD[0], APPCMD.slice(1), { env: e, timeout: 20 * 60000 });
   let res = null; try { res = JSON.parse(fs.readFileSync(path.join(cfgDir, 'result.json'), 'utf8')); } catch {}
-  if (!res) say('FAIL', 'app run ' + runNo + ' produced no result', (r.error && r.error.message) || r.stderr || ('exit ' + r.status));
-  else if (res.error) say('FAIL', 'app run ' + runNo + ' reported an error', res.error);
+  if (!res && !(env && env.FRAMEFORGE_FAULT && !/^corrupt/.test(env.FRAMEFORGE_FAULT))) say('FAIL', 'app run ' + runNo + ' produced no result', (r.error && r.error.message) || r.stderr || ('exit ' + r.status));
+  else if (res && res.error) say('FAIL', 'app run ' + runNo + ' reported an error', res.error);
   return { res, seconds: (Date.now() - t0) / 1000 };
 }
 const lastItems = (res) => { const s = res && res.steps.filter((x) => x.items); return s && s.length ? s[s.length - 1].items : []; };
@@ -69,42 +73,52 @@ function makeMedia() {
       '-vf', 'zscale=tin=bt709:pin=bt709:min=bt709:t=arib-std-b67:p=bt2020:m=bt2020nc,format=yuv420p10le', '-c:v', 'libx265', '-preset', 'ultrafast', '-crf', '18', '-x265-params', 'log-level=error',
       '-color_primaries', 'bt2020', '-color_trc', 'arib-std-b67', '-colorspace', 'bt2020nc', '-tag:v', 'hvc1', '-c:a', 'aac', '-shortest']),
   };
+  // 10-bit H.264 (common from cameras): most GPU decoders cannot read it, so FrameForge must fall back by itself
+  try { files.h264x10 = mk('camera 10bit.mp4', ['-f', 'lavfi', '-i', 'testsrc2=s=1920x1080:r=30:d=4', '-f', 'lavfi', '-i', 'sine=d=4', '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p10le', '-c:a', 'aac', '-shortest']); } catch {}
+  // real Dolby Vision 8.4 sample (iPhone style), shipped next to this script
+  const dvSrc = path.join(HERE, 'dv84.mov'); if (fs.existsSync(dvSrc)) { files.dv = path.join(m, 'IMG_DV.MOV'); fs.copyFileSync(dvSrc, files.dv); }
   // portrait phone clip: stored sideways with a rotation flag
   try { files.rot = mk('portrait.mov', ['-display_rotation', '90', '-i', files.h264, '-c', 'copy']); } // ffmpeg 7 and newer
   catch { files.rot = mk('portrait.mov', ['-i', files.h264, '-c', 'copy', '-metadata:s:v:0', 'rotate=90']); }    // older builds
   return files;
 }
 
-// the runs change FrameForge's saved settings and Undo list: keep the user's copies and put them back at the end
-const KEEP = ['settings.json', 'last-replace.json'];
-const saved = new Map();
-function keepUserFiles() { for (const n of KEEP) { try { saved.set(n, fs.readFileSync(path.join(DATA, n))); } catch { saved.set(n, null); } } }
-function restoreUserFiles() {
-  for (const [n, buf] of saved) { const f = path.join(DATA, n); try { if (buf) fs.writeFileSync(f, buf); else fs.rmSync(f, { force: true }); } catch (e) { console.log('could not restore ' + f + ': ' + e.message); } }
+// hold a file open the way a video player does: others may read it, but it cannot be moved, renamed or deleted
+// (the PowerShell holding it ends by itself after 3 minutes, also if this script is stopped)
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function lockFile(f) {
+  const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `$f=[IO.File]::Open('${f.replace(/'/g, "''")}','Open','Read','Read'); Start-Sleep 180; $f.Close()`], { windowsHide: true, stdio: 'ignore' });
+  for (let k = 0; k < 40; k++) { sleep(250); try { fs.renameSync(f, f + '.x'); fs.renameSync(f + '.x', f); } catch { return ps; } }
+  return ps; // could not confirm the lock; the check below still requires the original to be untouched
 }
 function main() {
-  fs.mkdirSync(WORK, { recursive: true });
-  keepUserFiles();
-  lines.push('FrameForge Windows qualification — ' + new Date().toString(), 'App folder: ' + APPDIR, 'Work folder: ' + WORK, '');
+  fs.mkdirSync(DATA, { recursive: true });
+  lines.push('FrameForge Windows qualification — ' + new Date().toString(), 'App folder: ' + APPDIR, 'Work folder: ' + WORK, 'Data folder for the test runs: ' + DATA, '');
+  say('INFO', 'machine', `${os.cpus().length} threads, ${os.cpus()[0] && os.cpus()[0].model}, ${Math.round(os.totalmem() / 2 ** 30)} GB, Windows ${os.release()}`);
   check('bundled ffmpeg and ffprobe run', run(FF, ['-version']).status === 0 && run(FP, ['-version']).status === 0, FF);
   const ffv = (run(FF, ['-version']).stdout || '').split(/\r?\n/)[0]; say('INFO', 'ffmpeg', ffv);
   check('work folder path with non-English letters and > 150 characters is usable', WORK.length > 0, WORK);
 
-  const watchDirs = isWin ? [path.join(process.env.APPDATA || '', 'FrameForge'), path.join(process.env.LOCALAPPDATA || '', 'FrameForge'), os.tmpdir()] : [];
+  const watchDirs = isWin ? [path.join(process.env.APPDATA || '', 'FrameForge'), path.join(process.env.LOCALAPPDATA || '', 'FrameForge'), path.join(process.env.APPDATA || '', 'Electron'), os.tmpdir()] : [];
   const before = watchDirs.map(snapshot);
   const t0 = Date.now();
   let files; try { files = makeMedia(); check('test videos made with the bundled ffmpeg', true); } catch (e) { check('test videos made with the bundled ffmpeg', false, e.message); return finish(); }
   const after0 = watchDirs.map(snapshot); // our own ffmpeg calls above may touch TEMP; compare app runs against this
 
   // 1) start-up and hardware
-  const r0 = app([{ size: [1280, 820], js: '0', name: 'start' }]);
+  const r0 = app([{ js: "document.querySelector('#summary').textContent = JSON.stringify({ dpr: devicePixelRatio, w: outerWidth, h: outerHeight, aw: screen.availWidth, ah: screen.availHeight }); 0", name: 'start' }]);
   const caps = r0.res ? JSON.parse(r0.res.steps[0].caps || '{}') : {};
+  let scr = {}; try { scr = JSON.parse(r0.res.steps[0].summary); } catch {}
+  say('INFO', 'display', `scaling ${Math.round((scr.dpr || 0) * 100)}%, window ${scr.w}x${scr.h}, usable screen ${scr.aw}x${scr.ah}`);
+  check('window fits on the screen at this display scaling', scr.w > 0 && scr.w <= scr.aw && scr.h <= scr.ah, JSON.stringify(scr));
+  app([{ js: '0', name: 'start2' }]); app([{ js: '0', name: 'start3' }]); // two warm starts for timing
   say('INFO', 'detected', `NVIDIA ${JSON.stringify(caps.nvenc || {})}  Intel ${JSON.stringify(caps.qsv || {})}  GPUs ${(caps.gpus || []).join(', ')}`);
   let log = ''; try { log = fs.readFileSync(path.join(DATA, 'frameforge.log'), 'utf8'); } catch {}
   const st = log.split(/\r?\n/).filter((l) => /startup:/.test(l) && Date.parse(l.slice(1, 25)) >= t0);
   for (const l of st) say('INFO', 'startup', l.replace(/^\[[^\]]*\] startup: /, ''));
   const shown = st.map((l) => /window shown (\d+) ms/.exec(l)).filter(Boolean).map((m) => +m[1]);
-  if (shown.length) say(shown[0] < 5000 ? 'PASS' : 'FAIL', `window shown in ${shown[0]} ms (target under 5 s on a warm start)`);
+  if (shown.length) { const warm = Math.min(...shown.slice(1).concat(shown[0])); say(warm < 5000 ? 'PASS' : 'FAIL', `window shown in ${shown.join(' / ')} ms (first / warm starts; target under 5 s warm)`); }
+  else say('UNVERIFIED', 'start-up time', 'no start-up lines in the log');
 
   // 2) encoders: each one forced, H.264 and HEVC, checked independently
   const enc = [['nvenc', 'NVIDIA'], ['qsv', 'Intel'], ['cpu', 'CPU']];
@@ -147,6 +161,20 @@ function main() {
   }
   say('UNVERIFIED', 'real iPhone Dolby Vision clip', 'run FrameForge on one of your own iPhone HDR videos and play the result on the phone');
 
+  // 3b) GPU decoder cannot read the source: must fall back and still finish
+  if (files.h264x10) { const out = path.join(WORK, 'x10'); fs.mkdirSync(out, { recursive: true });
+    const r = app([{ set: { mode: 'video', hw: 'auto', vcodec: 'hevc', container: 'mp4', outMode: 'custom', outDir: out, smart: false }, add: [files.h264x10] }, { start: true, name: 'run' }]);
+    const it = lastItems(r.res)[0] || {};
+    check('10-bit H.264 source (GPU decoders refuse it) still converts and decodes cleanly', it.state === 'done' && !decodesClean(it.outPath), (it.msg || it.state) + ' ' + (it.label || ''));
+    if (it.label) say('INFO', '10-bit H.264 used', it.label);
+  } else say('UNVERIFIED', 'GPU decode fallback', 'this ffmpeg could not make a 10-bit H.264 test clip');
+  // 3c) Dolby Vision 8.4 (iPhone): HLG picture kept and playable
+  if (files.dv) { const out = path.join(WORK, 'dv'); fs.mkdirSync(out, { recursive: true });
+    const r = app([{ set: { mode: 'video', hw: 'auto', vcodec: 'hevc', container: 'mp4', outMode: 'custom', outDir: out, smart: false }, add: [files.dv] }, { start: true, name: 'run' }]);
+    const it = lastItems(r.res)[0] || {}; const p = it.outPath ? probe(it.outPath) : null; const v = p && p.streams.find((x) => x.codec_type === 'video');
+    check('Dolby Vision 8.4 clip: converted, HLG kept, decodes cleanly', it.state === 'done' && v && v.color_transfer === 'arib-std-b67' && !decodesClean(it.outPath), `${it.state} ${it.msg || ''} ${v && v.color_transfer} ${it.label || ''}`);
+  } else say('UNVERIFIED', 'Dolby Vision clip', 'dv84.mov not next to this script');
+
   // 4) rotation
   { const out = path.join(WORK, 'rot'); fs.mkdirSync(out, { recursive: true });
     const r = app([{ set: { mode: 'video', hw: 'auto', vcodec: 'hevc', container: 'mp4', outMode: 'custom', outDir: out, smart: false }, add: [files.rot] }, { start: true, name: 'run' }]);
@@ -163,6 +191,59 @@ function main() {
     const u = app([{ js: "document.querySelector('#undoBtn').click(); 0", waitJs: "document.querySelector('#summary').textContent.startsWith('Undo')", name: 'undo' }]);
     check('Undo puts the original back byte for byte', fs.existsSync(f) && sha(f) === h0 && !fs.existsSync(placed), u.res && u.res.steps[0].summary); }
 
+  // 5b) killed after the original went to the Recycle Bin, before the result took its place: next start finishes it,
+  //     and Undo brings the original back from the Recycle Bin
+  { const dir = path.join(WORK, 'crash'); fs.mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, 'IMG_0003.MOV'); fs.copyFileSync(files.h264, f); const h0 = sha(f);
+    app([{ set: { mode: 'video', hw: 'auto', vcodec: 'hevc', container: 'mp4', outMode: 'replace', smart: false }, add: [f] }, { start: true, name: 'run' }], { FRAMEFORGE_FAULT: 'after-trash' });
+    const placed = path.join(dir, 'IMG_0003.mp4');
+    const crashed = !fs.existsSync(f);
+    const r2 = app([{ js: '0', name: 'restart' }]);
+    const left = fs.readdirSync(dir).filter((n) => n.startsWith('~ff-'));
+    check('crash mid-overwrite: next start puts the result in place, nothing left over', crashed && fs.existsSync(placed) && !decodesClean(placed) && !left.length, `crashed=${crashed} placed=${fs.existsSync(placed)} left=${left} ${r2.res && r2.res.steps[0].summary}`);
+    check('crash mid-overwrite: the record of unfinished work is cleared', !fs.existsSync(path.join(DATA, 'in-progress.json')));
+    const u = app([{ js: "document.querySelector('#undoBtn').click(); 0", waitJs: "document.querySelector('#summary').textContent.startsWith('Undo')", name: 'undo' }]);
+    check('crash mid-overwrite: Undo brings the original back from the Recycle Bin byte for byte', fs.existsSync(f) && sha(f) === h0 && !fs.existsSync(placed), u.res && u.res.steps[0].summary); }
+  // 5c) result damaged before the check: the original must stay
+  { const dir = path.join(WORK, 'damaged'); fs.mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, 'IMG_0004.MOV'); fs.copyFileSync(files.h264, f); const h0 = sha(f);
+    const r = app([{ set: { mode: 'video', hw: 'auto', vcodec: 'hevc', container: 'mp4', outMode: 'replace', smart: false }, add: [f] }, { start: true, name: 'run' }], { FRAMEFORGE_FAULT: 'corrupt-mid' });
+    const it = lastItems(r.res)[0] || {};
+    check('damaged result: original kept, nothing placed, row says why', sha(f) === h0 && !fs.existsSync(path.join(dir, 'IMG_0004.mp4')) && /cleanly/.test(it.kept || ''), it.kept || it.msg); }
+  // 5d) read-only original: overwrite works or keeps the original; either way the original is recoverable
+  if (isWin) { const dir = path.join(WORK, 'readonly'); fs.mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, 'IMG_0005.MOV'); fs.copyFileSync(files.h264, f); const h0 = sha(f); run('attrib', ['+R', f]);
+    const r = app([{ set: { mode: 'video', hw: 'auto', vcodec: 'hevc', container: 'mp4', outMode: 'replace', smart: false }, add: [f] }, { start: true, name: 'run' }]);
+    const it = lastItems(r.res)[0] || {};
+    if (fs.existsSync(f)) check('read-only original: kept unchanged', sha(f) === h0, it.kept || it.msg);
+    else { app([{ js: "document.querySelector('#undoBtn').click(); 0", waitJs: "document.querySelector('#summary').textContent.startsWith('Undo')", name: 'undo' }]);
+      check('read-only original: replaced, and Undo brings it back byte for byte', fs.existsSync(f) && sha(f) === h0); }
+    say('INFO', 'read-only original', `${it.state} ${it.kept || it.placeNote || ''}`);
+    try { run('attrib', ['-R', f]); } catch {} }
+  // 5e) original locked by another program: original untouched, result saved next to it
+  if (isWin) { const dir = path.join(WORK, 'locked'); fs.mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, 'IMG_0006.MOV'); fs.copyFileSync(files.h264, f); const h0 = sha(f); const ps = lockFile(f); say('INFO', 'locked original', 'held open by PowerShell with read sharing only');
+    const r = app([{ set: { mode: 'video', hw: 'auto', vcodec: 'hevc', container: 'mp4', outMode: 'replace', smart: false }, add: [f] }, { start: true, name: 'run' }]);
+    try { ps && ps.kill(); } catch {}
+    const it = lastItems(r.res)[0] || {};
+    check('locked original: left untouched, no partial file', fs.existsSync(f) && sha(f) === h0 && !fs.readdirSync(dir).some((n) => n.startsWith('~ff-')), `${it.state} ${it.kept || it.placeNote || it.msg || ''}`);
+    say('INFO', 'locked original', `${it.state} ${it.placeNote || it.kept || it.msg || ''}`); }
+  // 5f) other drives (USB disk, network share): only when listed in QUALIFY_EXTRA_DIRS (folders separated by ;)
+  const extra = (process.env.QUALIFY_EXTRA_DIRS || '').split(';').map((x) => x.trim()).filter(Boolean);
+  for (const root of extra) {
+    const dir = path.join(root, 'FrameForge qualify ' + Date.now());
+    try { fs.mkdirSync(dir, { recursive: true }); } catch (e) { check('other drive usable: ' + root, false, e.message); continue; }
+    const f = path.join(dir, 'IMG_0007.MOV'); fs.copyFileSync(files.h264, f); const h0 = sha(f);
+    const r = app([{ set: { mode: 'video', hw: 'auto', vcodec: 'hevc', container: 'mp4', outMode: 'replace', smart: false }, add: [f] }, { start: true, name: 'run' }]);
+    const it = lastItems(r.res)[0] || {}; const placed = path.join(dir, 'IMG_0007.mp4');
+    check(`overwrite on ${root}: result in place and plays`, it.state === 'done' && fs.existsSync(placed) && !decodesClean(placed), `${it.state} ${it.placeNote || it.kept || it.msg || ''}`);
+    say('INFO', `overwrite on ${root}`, it.placeNote || 'original went to the Recycle Bin');
+    app([{ js: "document.querySelector('#undoBtn').click(); 0", waitJs: "document.querySelector('#summary').textContent.startsWith('Undo')", name: 'undo' }]);
+    check(`Undo on ${root} brings the original back byte for byte`, fs.existsSync(f) && sha(f) === h0);
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+  if (!extra.length) say('UNVERIFIED', 'USB drive and network share', 'set QUALIFY_EXTRA_DIRS to a folder on each to test them');
+
   // 6) preview
   { const r = app([{ set: { mode: 'video', hw: 'auto', vcodec: 'hevc', container: 'mp4' }, add: [files.h264] },
       { js: 'window.__test.compare(0); 0', waitJs: '!!window.__test.C.res || !window.__test.C.busy', name: 'preview' },
@@ -174,16 +255,16 @@ function main() {
   if (isWin) {
     const after = watchDirs.map(snapshot); const news = [];
     watchDirs.forEach((d, i) => { for (const [f, m] of after[i]) { const was = after0[i].get(f); if ((was == null || was !== m) && (i < 2 || /frameforge|electron|chromium|crashpad|scoped_dir|~ff-|ff-sample|ff-upgrade/i.test(f))) news.push(f); } });
-    check('portable: nothing new in AppData\\FrameForge, LocalAppData\\FrameForge or FrameForge files in TEMP', !news.length, news.slice(0, 8).join(' | '));
-    const inDropbox = /[\\/]dropbox[\\/ (]/i.test(DATA + path.sep);
-    if (inDropbox) { let mark = ''; try { mark = fs.readFileSync(path.join(DATA, 'temp') + ':com.dropbox.ignored', 'utf8'); } catch {}
-      check('Dropbox: data\\temp is marked as ignored by Dropbox', mark.trim() === '1', 'marker: ' + JSON.stringify(mark)); }
-    else say('UNVERIFIED', 'Dropbox ignored marker', 'FrameForge is not in a Dropbox folder on this PC');
+    check('portable: nothing new in AppData\\FrameForge, LocalAppData\\FrameForge, AppData\\Electron or FrameForge files in TEMP', !news.length, news.slice(0, 8).join(' | '));
+    const others = []; watchDirs.forEach((d, i) => { if (i === 3) for (const [f] of after[i]) if (!after0[i].has(f) && !news.includes(f)) others.push(path.basename(f)); });
+    if (others.length) say('INFO', 'new in TEMP, not from FrameForge (Windows or other programs)', others.slice(0, 10).join(', '));
+    for (const d of ['temp', 'browser']) { let mark = ''; try { mark = fs.readFileSync(path.join(DATA, d) + ':com.dropbox.ignored', 'utf8'); } catch {}
+      check(`Dropbox: ${d} folder marked as ignored by Dropbox`, mark.trim() === '1', 'marker: ' + JSON.stringify(mark)); }
+    check('portable: settings, Undo list and log are in the data folder', ['settings.json', 'frameforge.log'].every((n) => fs.existsSync(path.join(DATA, n))));
   } else say('UNVERIFIED', 'portable / Recycle Bin / Dropbox checks', 'Windows only');
   finish();
 }
 function finish() {
-  restoreUserFiles();
   lines.push('', `PASS ${tally.PASS}   FAIL ${tally.FAIL}   UNVERIFIED ${tally.UNVERIFIED}`);
   const rep = path.join(HERE, 'qualify-report.txt'); fs.writeFileSync(rep, lines.join(os.EOL));
   console.log('\nReport: ' + rep);

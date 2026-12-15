@@ -7,3 +7,6 @@ dist/
 .DS_Store
 Thumbs.db
 __pycache__/
+tests/windows/work/
+tests/windows/qualify-report.txt
+tests/windows/dv84.mov

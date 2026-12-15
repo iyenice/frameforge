@@ -604,7 +604,11 @@ window.addEventListener('unhandledrejection', (e) => fatal(e.reason));
   const upgTxt = S.ffUpgrade && !['done', 'deferred'].includes(S.ffUpgrade.stage) ? upgradeProgressText(S.ffUpgrade) : '';
   $('#ffInfo').textContent = upgTxt || ((S.ffmpeg || (S.ffChecked ? 'ffmpeg not installed' : 'Reading ffmpeg version…')) + '  ·  ' + S.ffmpegPath);
   fillPresets(); writeForm(); refreshUi(); renderChips(); wire(); renderList(); updatePreview();
-  if (init.recovered && init.recovered.length) $('#summary').textContent = S.notice = `Finished ${init.recovered.length} overwrite${init.recovered.length === 1 ? '' : 's'} cut off when FrameForge last closed (${init.recovered.join(', ')}). Undo can still put the original${init.recovered.length === 1 ? '' : 's'} back.`;
+  const rec = init.recovered || { done: [], open: [] };
+  const notes = [];
+  if (rec.done.length) notes.push(`Finished ${rec.done.length} overwrite${rec.done.length === 1 ? '' : 's'} cut off when FrameForge last closed (${rec.done.join(', ')}). Undo can still put the original${rec.done.length === 1 ? '' : 's'} back.`);
+  if (rec.open.length) notes.push(`Could not finish yet: ${rec.open.join(', ')}. Nothing was deleted; FrameForge tries again next start (details in the log).`);
+  if (notes.length) $('#summary').textContent = S.notice = notes.join(' ');
   window.__ready = true;
 })();
 

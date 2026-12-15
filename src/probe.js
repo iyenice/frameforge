@@ -25,6 +25,8 @@ function parseMaster(sd) {
     wx: fr(sd.white_point_x), wy: fr(sd.white_point_y), min: fr(sd.min_luminance), max: fr(sd.max_luminance) };
   return Object.values(m).every((x) => isFinite(x) && x >= 0) && m.max > 0 ? m : null;
 }
+// default/forced flags, start and length of a stream (used to check a result against its source)
+const flags = (st) => { const d = st.disposition || {}, t = st.tags || {}; return { def: !!d.default, forced: !!d.forced, start: parseFloat(st.start_time) || 0, dur: parseFloat(st.duration) || tagDuration(t) }; };
 function parseProbe(j) {
   const streams = j.streams || [], fmt = j.format || {};
   const p = { duration: parseFloat(fmt.duration) || 0, size: parseInt(fmt.size, 10) || 0, formatName: fmt.format_name || '', ffTag: Object.keys(fmt.tags || {}).some((k) => k.toLowerCase() === 'frameforge'),
@@ -61,10 +63,10 @@ function parseProbe(j) {
     } else if (st.codec_type === 'audio') {
       p.audio.push({ aIndex: ai++, codec: st.codec_name || '?', channels: st.channels || 2,
         bitrate: parseInt(st.bit_rate, 10) || tagBitrate(tags),
-        lang: tags.language || '', title: tags.title || '' });
+        lang: tags.language || '', title: tags.title || '', ...flags(st) });
       if (!p.duration) p.duration = parseFloat(st.duration) || tagDuration(tags);
     } else if (st.codec_type === 'subtitle') {
-      p.subs.push({ sIndex: si++, codec: st.codec_name || '?', lang: tags.language || '' });
+      p.subs.push({ sIndex: si++, codec: st.codec_name || '?', lang: tags.language || '', ...flags(st) });
     }
   }
   if (!p.video && !p.audio.length) return { error: 'No video or audio found in this file' };
