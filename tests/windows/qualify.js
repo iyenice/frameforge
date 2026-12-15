@@ -256,6 +256,19 @@ function main() {
     let pv = {}; try { pv = JSON.parse(r.res.steps[r.res.steps.length - 1].summary); } catch {}
     check('preview makes 3 matching pictures on the default encoder', pv.n === 3, JSON.stringify(pv)); if (pv.label) say('INFO', 'preview', JSON.stringify(pv)); }
 
+  // 6b) cost of the full check done before an overwrite (the same ffmpeg command FrameForge runs), 1080p and 4K HEVC
+  for (const [name, size] of [['1080p', '1920x1080'], ['4K', '3840x2160']]) {
+    const f = path.join(WORK, 'media', `bench ${name} hevc.mp4`);
+    const src = ['-f', 'lavfi', '-i', `testsrc2=s=${size}:r=30:d=60`, '-f', 'lavfi', '-i', 'sine=f=440:d=60', '-f', 'lavfi', '-i', 'sine=f=660:d=60', '-map', '0', '-map', '1', '-map', '2'];
+    let mk = run(FF, ['-hide_banner', '-v', 'error', '-y', ...src, '-c:v', 'hevc_nvenc', '-preset', 'p4', '-b:v', name === '4K' ? '40M' : '10M', '-pix_fmt', 'p010le', '-c:a', 'aac', f]);
+    if (mk.status !== 0) mk = run(FF, ['-hide_banner', '-v', 'error', '-y', ...src, '-c:v', 'libx265', '-preset', 'ultrafast', '-x265-params', 'log-level=error', '-pix_fmt', 'yuv420p10le', '-c:a', 'aac', f]);
+    if (mk.status !== 0) { say('UNVERIFIED', `check speed ${name}`, 'could not make the test clip'); continue; }
+    const times = [];
+    for (let k = 0; k < 2; k++) { const t0 = Date.now(); const r = run(FF, ['-v', 'error', '-nostdin', '-nostats', '-i', f, '-map', '0:v:0', '-map', '0:a', '-f', 'null', '-']); times.push((Date.now() - t0) / 1000); if (r.status !== 0 || r.stderr.trim()) { say('FAIL', `check of a good ${name} file reported errors`, r.stderr); break; } }
+    const best = Math.min(...times);
+    say('INFO', `check speed ${name} HEVC 10-bit, 60 s, 2 audio tracks`, `${best.toFixed(1)} s (${(60 / best).toFixed(1)}x real time; runs ${times.map((x) => x.toFixed(1)).join(' / ')} s)`);
+  }
+
   // 7) portable: nothing written to AppData or TEMP by the app runs
   if (isWin) {
     const after = watchDirs.map(snapshot); const news = [];

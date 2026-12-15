@@ -157,8 +157,9 @@ t('the temp file of an overwrite that is still open is kept (it may be the only 
   // result is only in temp; final missing; but rename fails because the folder is read-only? simulate "open" by a destination dir problem:
   const rec = { original: o, tmp, tmpSince: since(), final: fin, size: RESULT.length, at: Date.now() };
   w.rec({ tmp: [{ path: tmp, since: since() }], replace: [rec] });
-  const realRename = fs.renameSync; fs.renameSync = (a, b) => { if (a === tmp) throw new Error('EBUSY'); return realRename(a, b); };
-  try { w.run(); } finally { fs.renameSync = realRename; }
+  const realRename = fs.renameSync, realLink = fs.linkSync, busy = () => { throw Object.assign(new Error('busy'), { code: 'EBUSY' }); };
+  fs.renameSync = (a, b) => (a === tmp ? busy() : realRename(a, b)); fs.linkSync = (a, b) => (a === tmp ? busy() : realLink(a, b));
+  try { w.run(); } finally { fs.renameSync = realRename; fs.linkSync = realLink; }
   assert(fs.existsSync(tmp), 'temp kept'); assert.strictEqual(w.left().replace.length, 1);
 });
 t('odd records (wrong types, missing fields) are ignored without harm', () => {
@@ -195,5 +196,25 @@ t('file server clock behind: the checked result is still recognised by its size 
   const tmp = w.file('~ff-1-1.mp4', RESULT, 30 * 60e3); // half an hour "older" than the job
   w.rec({ tmp: [], replace: [{ original: o, tmp, tmpSince: Date.now(), final: path.join(w.media, 'a.mp4'), size: RESULT.length, at: Date.now(), where: 'bin' }] });
   w.run(); assert.strictEqual(fs.readFileSync(path.join(w.media, 'a.mp4'), 'utf8'), RESULT); assert.strictEqual(w.undo.entries.length, 1);
+});
+console.log('final placement never replaces a file');
+for (const links of [true, false]) t(`file already at the destination is kept, result gets a free name (${links ? 'hard links' : 'no hard links: FAT/exFAT'})`, () => {
+  const w = world(); const dst = w.file('a.mp4', 'someone else'); const tmp = w.file('~ff-1-1.mp4', RESULT);
+  const real = fs.linkSync; if (!links) fs.linkSync = () => { throw Object.assign(new Error('not supported'), { code: 'EPERM' }); };
+  let used; try { used = R.placeNoReplace(tmp, dst); } finally { fs.linkSync = real; }
+  assert.strictEqual(fs.readFileSync(dst, 'utf8'), 'someone else'); assert.strictEqual(used, path.join(w.media, 'a (1).mp4'));
+  assert.strictEqual(fs.readFileSync(used, 'utf8'), RESULT); assert(!fs.existsSync(tmp));
+});
+t('file created by another program between the check and the move (race) is kept', () => {
+  const w = world(); const dst = path.join(w.media, 'a.mp4'); const tmp = w.file('~ff-1-1.mp4', RESULT);
+  const realL = fs.lstatSync; let first = true;
+  fs.lstatSync = (f, ...a) => { if (f === dst && first) { first = false; fs.writeFileSync(dst, 'raced in'); throw Object.assign(new Error('x'), { code: 'ENOENT' }); } return realL(f, ...a); }; // the check sees nothing, then the file appears
+  let used; try { used = R.placeNoReplace(tmp, dst); } finally { fs.lstatSync = realL; }
+  assert.strictEqual(fs.readFileSync(dst, 'utf8'), 'raced in'); assert.notStrictEqual(used, dst); assert.strictEqual(fs.readFileSync(used, 'utf8'), RESULT);
+});
+t('recovery placing a result also never replaces a file that appeared (hard link path)', () => {
+  const w = world(); const o = path.join(w.media, 'a.mov'); const fin = w.file('a.mp4', 'user'); const tmp = w.file('~ff-1-1.mp4', RESULT);
+  w.rec({ tmp: [], replace: [{ original: o, tmp, tmpSince: since(), final: fin, size: RESULT.length, at: Date.now(), where: 'bin' }] });
+  w.run(); assert.strictEqual(fs.readFileSync(fin, 'utf8'), 'user'); assert.strictEqual(fs.readFileSync(path.join(w.media, 'a (1).mp4'), 'utf8'), RESULT);
 });
 console.log(`${pass} passed, ${fail} failed`); fs.rmSync(ROOT, { recursive: true, force: true }); process.exit(fail ? 1 : 0);

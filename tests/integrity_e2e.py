@@ -203,4 +203,74 @@ check('next start puts the result in place, Undo restores the original byte for 
 rc, res = app('failplace2', [{"js": "document.querySelector('#undoBtn').click(); 0", "waitJs": "document.querySelector('#summary').textContent.startsWith('Undo')", "name": "undo"}])
 check('... and Undo brings the original back', os.path.isfile(f) and sha(f) == h0)
 
+# after a shutdown with the overwrite unresolved, the record and the only good copy must both still be there
+print('13b. shutdown with an overwrite unresolved keeps its record and the only good copy')
+D, (f,) = setup('unresolved', [(S + '/h264_1080.mp4', 'clip.mov')]); h0 = sha(f)
+rc, res = app('unresolved', [{"set": OVER, "add": [f]}, {"start": True, "name": "run"}], env={'FRAMEFORGE_FAULT': 'fail-place-norestore'})
+j = json.load(open(D + '/ud/in-progress.json')) if os.path.exists(D + '/ud/in-progress.json') else {}
+tm = leftovers(D + '/media')
+check('after the app closed: record lists the overwrite, result file still there and plays', len(j.get('replace', [])) == 1 and len(tm) == 1 and decodes(tm[0]), (j, tm))
+check('the original is not in the folder but safe in "FrameForge originals"', not os.path.exists(f) and any(sha(x) == h0 for x in glob.glob(D + '/media/FrameForge originals/*')))
+for k in (1, 2):
+    rc, res = app('unresolved', [{"js": "0", "name": "start%d" % k}])
+check('two more starts: finished once, one Undo entry, record gone', os.path.isfile(D + '/media/clip.mp4') and undo_entries(D) == 1 and not os.path.exists(D + '/ud/in-progress.json') and not leftovers(D + '/media'))
+
+print('14. a file appears at the destination while converting')
+import threading
+for mode in ('replace', 'custom'):
+    D, (f,) = setup('appear-' + mode, [(S + '/long.mp4', 'clip.mov')]); h0 = sha(f)
+    outdir = D + '/media'; theirs = outdir + '/clip.mp4'
+    def drop_in():
+        t0 = time.time()
+        while time.time() - t0 < 120:
+            if leftovers(outdir): open(theirs, 'w').write('their file'); return
+            time.sleep(0.05)
+    th = threading.Thread(target=drop_in); th.start()
+    st = dict(OVER, outMode=mode) if mode == 'replace' else dict(OVER, outMode='custom', outDir=outdir)
+    rc, res = app('appear-' + mode, [{"set": st, "add": [f]}, {"start": True, "name": "run"}]); th.join()
+    it = items(res, 'run'); out = it[0].get('outPath') if it else None
+    check(f'{mode}: their file untouched', os.path.exists(theirs) and open(theirs).read() == 'their file')
+    check(f'{mode}: result saved under another name and plays', out and out != theirs and os.path.isfile(out) and decodes(out), out)
+    if mode == 'replace':
+        rc, res = app('appear-' + mode, [{"js": "document.querySelector('#undoBtn').click(); 0", "waitJs": "document.querySelector('#summary').textContent.startsWith('Undo')", "name": "undo"}])
+        check('replace: Undo brings the original back and leaves their file alone', os.path.isfile(f) and sha(f) == h0 and open(theirs).read() == 'their file')
+
+print('15. a file appears at the very moment of final placement')
+for mode in ('replace', 'custom'):
+    D, (f,) = setup('race-' + mode, [(S + '/h264_1080.mp4', 'clip.mov')]); h0 = sha(f)
+    st = dict(OVER, outMode=mode) if mode == 'replace' else dict(OVER, outMode='custom', outDir=D + '/media')
+    rc, res = app('race-' + mode, [{"set": st, "add": [f]}, {"start": True, "name": "run"}], env={'FRAMEFORGE_FAULT': 'taken-at-place'})
+    it = items(res, 'run'); out = it[0].get('outPath') if it else None
+    check(f'{mode}: the other program\'s file is untouched, result saved beside it', open(D + '/media/clip.mp4').read() == 'another program' and out and out.endswith('clip (1).mp4') and decodes(out), out)
+    if mode == 'replace':
+        rc, res = app('race-' + mode, [{"js": "document.querySelector('#undoBtn').click(); 0", "waitJs": "document.querySelector('#summary').textContent.startsWith('Undo')", "name": "undo"}])
+        check('replace: Undo restores the original byte for byte', os.path.isfile(f) and sha(f) == h0)
+
+print('16. damage limited to the sound, or lost track languages, is refused')
+D0 = ROOT + '/lang-src'; shutil.rmtree(D0, ignore_errors=True); os.makedirs(D0)
+src_l = D0 + '/lang.mkv'
+subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', S + '/long.mp4', '-map', '0', '-c', 'copy', '-metadata:s:a:0', 'language=tur', src_l], check=True)
+for fault, word in (('corrupt-audio', 'cleanly'), ('strip-lang', 'language')):
+    D, (f,) = setup(fault, [(src_l, 'clip.mkv')]); h0 = sha(f)
+    rc, res = app(fault, [{"set": dict(OVER, container='mp4'), "add": [f]}, {"start": True, "name": "run"}], env={'FRAMEFORGE_FAULT': fault})
+    it = items(res, 'run')
+    check(f'{fault}: original kept, row says {word}', sha(f) == h0 and it and word in str(it[0].get('kept') or ''), it and it[0].get('kept'))
+    check(f'{fault}: nothing placed, no partial file', not os.path.exists(D + '/media/clip.mp4') and not leftovers(D + '/media'))
+D, (f,) = setup('lang-ok', [(src_l, 'clip.mkv')])
+rc, res = app('lang-ok', [{"set": dict(OVER, container='mp4'), "add": [f]}, {"start": True, "name": "run"}])
+pr = ffprobe(D + '/media/clip.mp4')
+check('without damage: overwrite done and the language is kept', pr and [x.get('tags', {}).get('language') for x in pr['streams'] if x['codec_type'] == 'audio'] == ['tur'], pr and [x.get('tags') for x in pr['streams']])
+
+print('17. Stop pressed while the result is being checked')
+D, (f,) = setup('stopcheck', [(S + '/long.mp4', 'clip.mov')]); h0 = sha(f)
+rc, res = app('stopcheck', [{"set": OVER, "add": [f]}, {"start": True, "name": "run"}], env={'FRAMEFORGE_FAULT': 'cancel-in-check'})
+pidf = glob.glob(D + '/media/*.checkpid'); pid = int(open(pidf[0]).read()) if pidf else None
+for x in pidf: os.remove(x)
+alive = pid is not None and os.path.exists('/proc/%d' % pid) and 'zombie' not in open('/proc/%d/status' % pid).read().lower()
+it = items(res, 'run')
+check('the check had started (test precondition)', pid is not None)
+check('the check process was ended', pid is not None and not alive)
+check('original untouched, nothing placed, no partial file', sha(f) == h0 and not os.path.exists(D + '/media/clip.mp4') and not leftovers(D + '/media'), glob.glob(D + '/media/*'))
+check('the row says the original was kept because it was stopped', it and 'stopped' in str(it[0].get('kept') or it[0].get('state')), it and (it[0].get('state'), it[0].get('kept')))
+
 print(f'{ok} passed, {bad} failed'); sys.exit(1 if bad else 0)

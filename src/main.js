@@ -260,7 +260,7 @@ function saveJournal() {
     writeAtomic(journalFile(), JSON.stringify(journal));
   } catch (e) { log('journal save failed: ' + e.message); }
 }
-const { lst, ownTemp, writeAtomic, freeName, recoverInterrupted: recoverJournal } = require('./recovery');
+const { lst, ownTemp, writeAtomic, placeNoReplace, recoverInterrupted: recoverJournal } = require('./recovery');
 function recoverInterrupted() {
   loadUndo();
   const r = recoverJournal(journalFile(), { undo: undoLog, saveUndo, recycleFind: (...a) => require('./recycle').recycleFind(...a), log });
@@ -499,6 +499,12 @@ async function checkResult(item, plan, tmpOut, pr, job) {
     const n = fs.statSync(tmpOut).size, at = { begin: 0.02, mid: 0.5, end: 0.97 }[fault.slice(8)];
     const fd = fs.openSync(tmpOut, 'r+'); fs.writeSync(fd, require('crypto').randomBytes(65536), 0, 65536, Math.floor(n * at)); fs.closeSync(fd);
   }
+  if (fault === 'corrupt-audio') { // tests only: damage one audio packet in the middle, nothing else
+    const r = await run(FFPROBE, ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'packet=pos,size', '-of', 'csv=p=0', tmpOut], 60000);
+    const pk = r.stdout.trim().split(/\r?\n/).map((l) => l.split(',').map(Number)).filter((x) => x[0] > 0); const [sz, pos] = pk[Math.floor(pk.length / 2)].sort((a, b) => a - b);
+    const fd = fs.openSync(tmpOut, 'r+'); fs.writeSync(fd, Buffer.alloc(sz, 0xff), 0, sz, pos); fs.closeSync(fd);
+  }
+  if (fault === 'strip-lang') { const t2 = tmpOut + '.x' + path.extname(tmpOut); await run(FFMPEG, ['-v', 'error', '-i', tmpOut, '-map', '0', '-c', 'copy', '-metadata:s:a', 'language=und', '-disposition:s', '0', t2], 60000); fs.renameSync(t2, tmpOut); pr = await probeFile(tmpOut); } // tests only
   const args = (plan.attempts[0] && plan.attempts[0].args) || [];
   const mapped = (kind) => args.filter((a) => new RegExp('^0:' + kind + ':\\d+$').test(a)).map((a) => Number(a.split(':')[2]));
   const same = (src, out, what) => {
@@ -515,11 +521,19 @@ async function checkResult(item, plan, tmpOut, pr, job) {
   if (pr.video && pr.duration) for (const a of pr.audio) {
     if (a.dur && Math.abs(a.start + a.dur - pr.duration) > Math.max(0.5, pr.duration * 0.01)) return 'a sound track in the result does not run to the end of the picture';
   }
-  if (job) send('job', { id: job.id, state: 'running', pct: 100, label: 'Checking the result before replacing the original' });
+  const label = 'Checking every frame before replacing the original';
+  if (job) send('job', { id: job.id, state: 'running', pct: 0, label, fps: 0, speed: 0, eta: null });
   // stoppable like a conversion: Stop or closing the app ends the check and keeps the original
   const t = await new Promise((resolve) => {
-    const child = spawn(FFMPEG, ['-v', 'error', '-nostdin', '-i', tmpOut, ...(pr.video ? ['-map', '0:v:0'] : []), ...(pr.audio.length ? ['-map', '0:a'] : []), '-f', 'null', '-'], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
-    running.add(child); let err = '';
+    const child = spawn(FFMPEG, ['-v', 'error', '-nostdin', '-nostats', '-progress', 'pipe:1', '-i', tmpOut, ...(pr.video ? ['-map', '0:v:0'] : []), ...(pr.audio.length ? ['-map', '0:a'] : []), '-f', 'null', '-'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    running.add(child); let err = '', last = 0;
+    if (fault === 'cancel-in-check') { fs.writeFileSync(tmpOut + '.checkpid', String(child.pid)); setTimeout(() => cancelAll(), 150); } // tests only: Stop pressed during the check
+    child.stdout.on('data', (d) => {
+      const m = /out_time_us=(\d+)\s*$/m.exec(String(d).split('progress=')[0]) || /out_time_us=(\d+)/.exec(String(d));
+      if (!m || !job || !pr.duration) return;
+      const pct = Math.min(99, (Number(m[1]) / 1e6 / pr.duration) * 100);
+      if (Date.now() - last > 400) { last = Date.now(); send('job', { id: job.id, state: 'running', pct, label, fps: 0, speed: 0, eta: null }); }
+    });
     child.stderr.on('data', (d) => { if (err.length < 65536) err += d; });
     const done = (ok) => { running.delete(child); resolve({ ok, stderr: err }); };
     child.on('error', () => done(false)); child.on('close', (code) => done(code === 0));
@@ -569,12 +583,11 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
     }
   }
   fault('after-trash');
-  if (lst(finalOut) && !(finalOut.toLowerCase() === item.path.toLowerCase() && !fs.existsSync(item.path))) {
-    const free = freeName(finalOut); if (free) { log('destination taken meanwhile, saving as ' + free); finalOut = free; rec.placed = free; jr.final = free; saveJournal(); }
-  }
   try {
     if (/^fail-place/.test(process.env.FRAMEFORGE_FAULT || '')) throw Object.assign(new Error('test: busy'), { code: 'EBUSY' }); // tests only
-    await moveFile(tmpOut, finalOut);
+    if (process.env.FRAMEFORGE_FAULT === 'taken-at-place') fs.writeFileSync(finalOut, 'another program'); // tests only: appears at the last moment
+    const used = placeNoReplace(tmpOut, finalOut, log);
+    if (used !== finalOut) { jr.final = used; saveJournal(); finalOut = used; rec.placed = used; note = (note ? note + ' ' : '') + `A file named ${path.basename(jr.final)} appeared meanwhile, so the result is saved as ${path.basename(used)}.`; }
   } catch (e) {
     // Original was already moved out of the way; try to restore it before reporting the error.
     let restoredOrig = false;
@@ -890,7 +903,7 @@ async function runJob(job, lane) {
             const res = await replaceOriginal(item, s, plan, tmpOut, finalOut, size, job);
             if (res.kept) { kept = res.kept; placed = item.path; } else placed = res.out;
             if (res.note) placeNote = res.note;
-          } else { if (lst(finalOut)) { const free = freeName(finalOut); if (free) placed = free; } await moveFile(tmpOut, placed); }
+          } else { if (process.env.FRAMEFORGE_FAULT === 'taken-at-place') fs.writeFileSync(finalOut, 'another program'); placed = placeNoReplace(tmpOut, finalOut, log); }
         } finally { placing--; }
         try { const pst = fs.statSync(placed); produced.set(placed.toLowerCase(), { size: pst.size, mtime: pst.mtimeMs }); } catch {}
         log(`#${job.id} done with "${attempt.label}" in ${seconds.toFixed(1)}s -> ${placed}${kept ? ' (original kept: ' + kept + ')' : ''}${quality ? ' ' + JSON.stringify(quality) : ''}`);

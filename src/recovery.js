@@ -11,6 +11,34 @@ const sizeOf = (f) => { const st = lst(f); return st && st.isFile() ? st.size : 
 const ownTemp = (f, since) => TMP_NAME.test(path.basename(String(f || ''))) && (() => { const st = lst(f); return !!st && st.isFile() && !st.isSymbolicLink() && st.mtimeMs >= (Number(since) || 0) - 600000; })();
 const sameFile = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 function freeName(file) { const ext = path.extname(file), base = file.slice(0, -ext.length); for (let i = 1; i < 1000; i++) { const c = `${base} (${i})${ext}`; if (!lst(c)) return c; } return null; }
+// Put a finished file in place without ever replacing a file that is already there, even one another program
+// creates at the last moment: a hard link fails if the name exists (atomic on NTFS and most shares), then the temp
+// name is removed. Where links are not supported (FAT/exFAT drives, some shares) it falls back to check-then-rename,
+// which leaves a window of a few milliseconds. Returns the name actually used.
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function placeNoReplace(src, dst, log) {
+  for (let tries = 0; tries < 1000; tries++) {
+    if (lst(dst)) { const f = freeName(dst); if (!f) throw new Error('no free name for ' + dst); if (log) log('destination taken, saving as ' + f); dst = f; continue; }
+    try { fs.linkSync(src, dst); }
+    catch (e) {
+      if (e.code === 'EEXIST') continue;
+      // no hard links here: last-moment check, then rename (retrying while a scanner holds the file)
+      for (let i = 0; ; i++) {
+        if (lst(dst)) break;
+        try { fs.renameSync(src, dst); return dst; }
+        catch (e2) {
+          if (e2.code === 'EXDEV') { fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL); fs.unlinkSync(src); return dst; }
+          if (!['EPERM', 'EBUSY', 'EACCES'].includes(e2.code) || i >= 6) throw e2;
+          pause(80 * (i + 1));
+        }
+      }
+      continue;
+    }
+    for (let i = 0; ; i++) { try { fs.unlinkSync(src); break; } catch (e) { if (i >= 6) { if (log) log('placed, but the temp name could not be removed: ' + src); break; } pause(80 * (i + 1)); } }
+    return dst;
+  }
+  throw new Error('no free name for ' + dst);
+}
 function undoHas(undo, r, placed) { return undo.entries.some((e) => e.at === r.at && sameFile(e.placed, placed)); }
 function addUndo(ctx, r, placed, where, backup) { if (!undoHas(ctx.undo, r, placed)) ctx.undo.entries.push({ original: r.original, placed, size: r.size, at: r.at, where, ...(backup ? { backup } : {}) }); ctx.saveUndo(); }
 // one interrupted overwrite; returns 'done', 'nothing' (original was never moved) or 'open' (try again later)
@@ -42,9 +70,7 @@ function settleReplace(r, ctx) {
   if (sizeOf(r.final) === r.size && !tmpOurs) { addUndo(ctx, r, r.final, where, backup); log('recovery: overwrite of ' + r.original + ' was complete; Undo recorded'); return 'done'; }
   // 3. the checked result still waits in its temp file: put it in place (or beside a file that appeared there)
   if (tmpOurs) {
-    const dest = !lst(r.final) ? r.final : freeName(r.final);
-    if (!dest) return 'open';
-    fs.renameSync(r.tmp, dest); addUndo(ctx, r, dest, where, backup);
+    const dest = placeNoReplace(r.tmp, r.final, log); addUndo(ctx, r, dest, where, backup);
     log('recovery: finished interrupted overwrite of ' + r.original + ' -> ' + dest); return 'done';
   }
   // 4. no result anywhere: bring the original back
@@ -87,4 +113,4 @@ function recoverInterrupted(file, ctx) {
   try { if (keep.length || leftTmp.length) writeAtomic(journalFile(), JSON.stringify({ tmp: leftTmp, replace: keep })); else fs.rmSync(journalFile(), { force: true }); } catch {}
   return { done, open, keep, leftTmp };
 }
-module.exports = { TMP_NAME, lst, ownTemp, writeAtomic, freeName, settleReplace, recoverInterrupted };
+module.exports = { TMP_NAME, lst, ownTemp, writeAtomic, freeName, placeNoReplace, settleReplace, recoverInterrupted };

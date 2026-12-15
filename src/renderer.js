@@ -164,7 +164,7 @@ function targetText(st) {
 }
 const HWN = { auto: 'Auto', nvenc: 'NVIDIA', qsv: 'Intel', amf: 'AMD', cpu: 'CPU' };
 function encText(it) {
-  if (it.label && ['running', 'done'].includes(it.state)) return /^(Measuring|Finding)/.test(it.label) ? (it.encLabel || '…') : (it.encLabel = it.label);
+  if (it.label && ['running', 'done'].includes(it.state)) return /^(Measuring|Finding|Checking)/.test(it.label) ? (it.encLabel || '…') : (it.encLabel = it.label);
   return S.settings.mode === 'video' ? HWN[S.settings.hw] : '–';
 }
 function resText(it) {
@@ -179,7 +179,7 @@ function statusText(it) {
     case 'ready': return it.probe ? (unusable(it) || 'Ready') : it.error;
     case 'queued': return 'Waiting…';
     case 'running': {
-      const a = /^(Measuring|Finding)/.test(it.label || '') ? [it.label] : [];
+      const a = /^(Measuring|Finding|Checking)/.test(it.label || '') ? [it.label] : [];
       if (it.pct) a.push(it.pct.toFixed(it.pct < 10 ? 1 : 0) + '%'); else a.push('Starting…');
       if (it.fps) a.push(Math.round(it.fps) + ' fps');
       if (it.speed) a.push(it.speed.toFixed(it.speed < 10 ? 1 : 0) + '×');
