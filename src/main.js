@@ -527,7 +527,7 @@ async function checkResult(item, plan, tmpOut, pr, job) {
   if (job) send('job', { id: job.id, state: 'running', pct: 0, label, fps: 0, speed: 0, eta: null });
   // stoppable like a conversion: Stop or closing the app ends the check and keeps the original
   const t = await new Promise((resolve) => {
-    const child = spawn(FFMPEG, ['-v', 'warning', '-nostdin', '-nostats', '-progress', 'pipe:1', '-i', tmpOut, ...(pr.video ? ['-map', '0:v:0'] : []), ...(pr.audio.length ? ['-map', '0:a'] : []), '-f', 'null', '-'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(FFMPEG, ['-v', 'level+warning', '-nostdin', '-nostats', '-progress', 'pipe:1', '-i', tmpOut, ...(pr.video ? ['-map', '0:v:0'] : []), ...(pr.audio.length ? ['-map', '0:a'] : []), '-f', 'null', '-'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     running.add(child); let err = '', last = 0;
     if (fault === 'cancel-in-check') { fs.writeFileSync(tmpOut + '.checkpid', String(child.pid)); setTimeout(() => cancelAll(), 150); } // tests only: Stop pressed during the check
     child.stdout.on('data', (d) => {
@@ -541,6 +541,10 @@ async function checkResult(item, plan, tmpOut, pr, job) {
     child.on('error', () => done(false)); child.on('close', (code) => done(code === 0));
   });
   if (cancelled || (job && job.cancel)) return 'the conversion was stopped before the original was replaced';
+  // every error, and every warning except known harmless notices, rejects the result (keeping the original is the safe side)
+  const HARMLESS = /Guessed Channel Layout/;
+  const bad = t.stderr.split(/\r?\n/).filter((l) => l.trim() && !(/\[warning\]/.test(l) && HARMLESS.test(l)));
+  t.stderr = bad.join('\n');
   if (!t.ok || t.stderr.trim()) { log('result check failed for ' + tmpOut + ': ' + t.stderr.trim().split(/\r?\n/).slice(0, 3).join(' | ')); return 'the result did not play back cleanly from start to end'; }
   return '';
 }
