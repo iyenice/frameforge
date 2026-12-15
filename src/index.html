@@ -83,7 +83,7 @@
         <label>Subtitles<select data-k="subsMode"><option value="keep">Keep</option><option value="none">Remove</option></select></label>
       </div>
       <div class="grid2">
-          <label>10-bit sources<select data-k="tenBit"><option value="keep">Keep 10-bit (HEVC/AV1)</option><option value="8bit">Convert to 8-bit</option></select></label>
+          <label title="10-bit is kept for HEVC and AV1; H.264 is always 8-bit">10-bit sources<select data-k="tenBit"><option value="keep">Keep 10-bit</option><option value="8bit">Convert to 8-bit</option></select></label>
           <label title="HDR and Dolby Vision clips (many phone videos). Keep HDR needs HEVC or AV1 with 10-bit kept; anything else is converted to SDR so it does not look washed out.">HDR sources<select data-k="hdr"><option value="keep">Keep HDR</option><option value="sdr">Convert to SDR</option></select></label>
           <label>Interlaced sources<select data-k="deinterlace"><option value="auto">Deinterlace</option><option value="off">Leave as is</option></select></label>
           <label class="check"><input type="checkbox" data-k="hwDecode"> Decode on the GPU too</label>

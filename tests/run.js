@@ -22,7 +22,24 @@ function convert(it, s, caps) {
   const out = path.join(OUT, `o${n++}.${plan.ext}`);
   const r = spawnSync('ffmpeg', [...a.args, out], { encoding: 'utf8' });
   assert.strictEqual(r.status, 0, 'ffmpeg failed: ' + r.stderr.slice(-500) + '\n' + a.args.join(' '));
+  verifyOutput(it, plan, out);
   return { plan, out, p: probe(out) };
+}
+// A clean exit is not proof: decode the whole result, compare its length with what was asked, and check that sound
+// and picture end together.
+function verifyOutput(it, plan, out) {
+  const d = spawnSync('ffmpeg', ['-v', 'error', '-nostdin', '-i', out, '-f', 'null', '-'], { encoding: 'utf8' });
+  assert(d.status === 0 && !d.stderr.trim(), 'result does not decode cleanly: ' + d.stderr.slice(0, 300));
+  const j = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', out]));
+  const dur = parseFloat(j.format.duration), keyCut = /Copy/.test(plan.attempts[0].label) && (plan.trim || {}).start;
+  if (plan.duration && !keyCut) assert(Math.abs(dur - plan.duration) <= Math.max(0.25, plan.duration * 0.02), `length ${dur} s, asked for ${plan.duration} s`);
+  const v = j.streams.find((x) => x.codec_type === 'video'), auds = j.streams.filter((x) => x.codec_type === 'audio');
+  const wantAudio = plan.attempts[0].args.filter((x) => /^0:a:\d+$/.test(x)).length;
+  assert(auds.length >= wantAudio, `${auds.length} audio tracks in the result, ${wantAudio} expected`);
+  if (v && auds.length && !keyCut) for (const au of auds) {
+    const vd = parseFloat(v.duration || dur), ad = parseFloat(au.duration || dur);
+    if (isFinite(vd) && isFinite(ad)) assert(Math.abs(vd - ad) <= 0.15, `sound and picture end ${Math.abs(vd - ad).toFixed(3)} s apart`);
+  }
 }
 const has = (args, ...seq) => { const s = ' ' + args.join(' ') + ' '; return s.includes(' ' + seq.join(' ') + ' '); };
 

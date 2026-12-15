@@ -40,6 +40,8 @@ python3 tests/overwrite_e2e.py    # overwrite / undo / watch scenarios in real E
 python3 tests/preview_e2e.py      # before/after preview dialog in real Electron (Linux, needs xvfb)
 python3 tests/portable_e2e.py     # portable mode: nothing written outside the data folder (12 checks)
 python3 tests/quit_e2e.py         # closing the app mid-conversion leaves no partial files, originals untouched (10 checks)
+python3 tests/integrity_e2e.py    # faults: full disk, locked/read-only files, hard crashes mid-overwrite, lost sound/subtitles (31 checks, needs root)
+# On Windows: put tests/windows next to FrameForge.exe as "qualify" and run qualify.cmd (NVIDIA, Intel, HDR, Recycle Bin, portable, Dropbox)
 sh tests/get-real-hdr.sh           # optional: real HDR10 / Dolby Vision clips from the FFmpeg test suite for 6 more unit tests
 LIBRARY=/path/to/videos python3 tests/library_e2e.py   # overwrite + undo over a copy of your own folder
 ```

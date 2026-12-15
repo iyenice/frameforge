@@ -1,7 +1,7 @@
 'use strict';
 // startup timing for the log: when Windows started the process, and when this file began to run
 const T_LAUNCH = Date.now() - Math.round(process.uptime() * 1000), T_MAIN = Date.now();
-const { app, BrowserWindow, ipcMain, dialog, shell, powerSaveBlocker, net, protocol } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, powerSaveBlocker, net, protocol, screen } = require('electron');
 const { pathToFileURL } = require('url');
 const path = require('path');
 const fs = require('fs');
@@ -239,6 +239,55 @@ let watchReplaceOk = false;
 let queue = [], running = new Set(), busy = false, cancelled = false, blocker = null, activeSettings = null, activeWorkers = 1, capsPromise = null;
 let replaceBatchReset = false;
 const tmpOutputs = new Set(); let placing = 0; // partial results next to the user's files; overwrite steps in progress
+
+// ---------- crash safety ----------
+// in-progress.json lists partial results being written and overwrites being carried out. Normally it is empty and
+// removed; after a crash or power cut, the next start uses it to remove partial files and to finish or roll back
+// an overwrite that was cut off half-way, so an original is never left missing without its replacement and Undo.
+const journalFile = () => path.join(userDir(), 'in-progress.json');
+const journal = { tmp: [], replace: [] };
+function saveJournal() {
+  journal.tmp = [...tmpOutputs];
+  try {
+    if (!journal.tmp.length && !journal.replace.length) { fs.rmSync(journalFile(), { force: true }); return; }
+    const t = journalFile() + '.tmp'; fs.writeFileSync(t, JSON.stringify(journal)); fs.renameSync(t, journalFile());
+  } catch (e) { log('journal save failed: ' + e.message); }
+}
+const isPartial = (f) => /^~ff-\d+-[\w-]+\.\w+$/.test(path.basename(String(f || '')));
+const sizeOf = (f) => { try { return fs.statSync(f).size; } catch { return -1; } };
+function recoverInterrupted() {
+  let j; try { j = JSON.parse(fs.readFileSync(journalFile(), 'utf8')); } catch { return []; }
+  const done = [];
+  loadUndo();
+  for (const r of Array.isArray(j.replace) ? j.replace : []) {
+    try {
+      const sameName = r.final.toLowerCase() === r.original.toLowerCase();
+      const tmpThere = isPartial(r.tmp) && fs.existsSync(r.tmp);
+      // the original still in its place: the overwrite never started; just drop the unused result
+      const originalUntouched = sameName ? tmpThere && fs.existsSync(r.original) : fs.existsSync(r.original);
+      if (originalUntouched) { if (tmpThere) fs.unlinkSync(r.tmp); log('recovery: overwrite of ' + r.original + ' had not started; original kept'); continue; }
+      const folderCopy = path.join(path.dirname(r.original), 'FrameForge originals', path.basename(r.original));
+      const where = r.where || (fs.existsSync(folderCopy) ? 'folder' : 'bin');
+      const backup = r.backup || (where === 'folder' ? folderCopy : undefined);
+      if (tmpThere && !fs.existsSync(r.final)) fs.renameSync(r.tmp, r.final); // the result was checked before the original was moved
+      if (sizeOf(r.final) === r.size) {
+        if (!undoLog.entries.some((e) => e.placed === r.final && e.at === r.at)) undoLog.entries.push({ original: r.original, placed: r.final, size: r.size, at: r.at, where, ...(backup ? { backup } : {}) });
+        log('recovery: finished interrupted overwrite of ' + r.original + ' -> ' + r.final);
+        done.push(path.basename(r.original));
+      } else {
+        // no usable result: put the original back
+        const src = where === 'folder' ? (fs.existsSync(backup) ? { data: backup } : null) : recycleFind(r.original, r.at);
+        if (src && !fs.existsSync(r.original)) { fs.renameSync(src.data, r.original); if (src.info) { try { fs.unlinkSync(src.info); } catch {} } log('recovery: restored original ' + r.original); }
+        else log('recovery: could not settle interrupted overwrite of ' + r.original);
+      }
+    } catch (e) { log('recovery failed for ' + (r && r.original) + ': ' + e.message); }
+  }
+  for (const f of Array.isArray(j.tmp) ? j.tmp : []) { if (isPartial(f)) { try { fs.unlinkSync(f); log('recovery: removed unfinished ' + f); } catch {} } }
+  saveUndo();
+  try { fs.rmSync(journalFile(), { force: true }); } catch {}
+  return done;
+}
+let recovered = [];
 const pathStats = {}; // attempt label -> { ok, fail } for this session
 
 function runAttempt(job, attempt, tmpOut, duration, rawArgs, silent) {
@@ -452,6 +501,12 @@ async function moveFile(src, dst) {
   }
 }
 
+// Overwriting must not silently lose subtitle tracks the chosen format cannot hold (picture subtitles into MP4).
+function lostSubs(item, s, plan) {
+  const planned = ((plan.attempts[0] && plan.attempts[0].args) || []).filter((a) => /^0:s:\d+$/.test(a)).length;
+  const had = item.probe && (s.mode === 'remux' || s.subsMode !== 'none') ? item.probe.subs.length : 0;
+  return { planned, lost: Math.max(0, had - planned) };
+}
 // Replace mode: check the result, move the original out of the way (Recycle Bin, or a
 // "FrameForge originals" folder where there is no bin, e.g. a NAS share), then take its place.
 async function replaceOriginal(item, s, plan, tmpOut, finalOut, size) {
@@ -461,22 +516,39 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size) {
   if (pr.error) return drop('the result could not be read back');
   if (plan.duration && pr.duration && Math.abs(pr.duration - plan.duration) > Math.max(1, plan.duration * 0.02)) return drop('the result has a different length');
   if (item.probe.video && !pr.video) return drop('the result has no video');
+  const subs = lostSubs(item, s, plan);
+  if (subs.lost) return drop(`the result would lose ${subs.lost} subtitle track${subs.lost === 1 ? '' : 's'} that ${plan.ext.toUpperCase()} cannot hold; choose MKV to keep ${subs.lost === 1 ? 'it' : 'them'}`);
+  if (pr.subs.length < subs.planned) return drop('the result is missing subtitle tracks');
+  const wantAudio = ((plan.attempts[0] && plan.attempts[0].args) || []).filter((a) => /^0:a:\d+$/.test(a)).length;
+  if (pr.audio.length < wantAudio) return drop(`the result is missing sound (${pr.audio.length} of ${wantAudio} audio tracks)`);
+  // the end of the file must decode: catches a result cut short or damaged at the end
+  if (pr.video) { const t = await run(FFMPEG, ['-v', 'error', '-nostdin', '-sseof', '-3', '-i', tmpOut, '-map', '0:v:0', '-f', 'null', '-'], 120000); if (!t.ok || t.stderr.trim()) return drop('the end of the result could not be read'); }
   let note = null; const rec = { original: item.path, placed: finalOut, size, at: Date.now(), where: 'bin' };
+  const jr = { original: item.path, tmp: tmpOut, final: finalOut, size, at: rec.at };
+  journal.replace.push(jr); saveJournal();
+  const settle = () => { const i = journal.replace.indexOf(jr); if (i >= 0) journal.replace.splice(i, 1); saveJournal(); };
+  const fault = (at) => { if (process.env.FRAMEFORGE_FAULT === at) process.kill(process.pid, 'SIGKILL'); }; // tests only: simulate a hard crash here
+  fault('before-trash');
   try { if (process.env.FRAMEFORGE_NO_TRASH) throw new Error('test'); await shell.trashItem(item.path); }
   catch {
     try {
       const keep = path.join(path.dirname(item.path), 'FrameForge originals');
+      var madeKeep = !fs.existsSync(keep);
       fs.mkdirSync(keep, { recursive: true });
       let dst = path.join(keep, path.basename(item.path)), n = 1;
       while (fs.existsSync(dst)) dst = path.join(keep, `${path.basename(item.path, path.extname(item.path))} (${n++})${path.extname(item.path)}`);
       await moveFile(item.path, dst); rec.where = 'folder'; rec.backup = dst;
+      jr.where = 'folder'; jr.backup = dst; saveJournal();
       note = 'No Recycle Bin here: the original was moved to the "FrameForge originals" folder.';
     } catch (e) {
+      if (madeKeep) { try { fs.rmdirSync(path.join(path.dirname(item.path), 'FrameForge originals')); } catch {} }
+      settle();
       const alt = outputPath(item, Object.assign({}, s, { outMode: 'same' }), plan.ext);
       await moveFile(tmpOut, alt);
       return { out: alt, note: 'The original could not be moved (' + e.code + '), so the result was saved next to it.' };
     }
   }
+  fault('after-trash');
   try {
     await moveFile(tmpOut, finalOut);
   } catch (e) {
@@ -490,10 +562,13 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size) {
       if (replaceBatchReset) { undoLog = { started: Date.now(), entries: [] }; replaceBatchReset = false; }
       undoLog.entries.push(rec); saveUndo();
     }
+    settle();
     throw e;
   }
+  fault('after-place');
   if (replaceBatchReset) { undoLog = { started: Date.now(), entries: [] }; replaceBatchReset = false; }
   undoLog.entries.push(rec); saveUndo();
+  settle();
   return { out: finalOut, note };
 }
 
@@ -740,10 +815,18 @@ async function runJob(job, lane) {
     plan.notes.push(`Could not reach the quality goal on samples (best ${auto.metric === 'vmaf' ? 'VMAF ' + auto.score.toFixed(1) : 'SSIM ' + auto.score.toFixed(3)} at Q ${auto.q}); converted using that best setting.`);
   }
   if (byScore && !auto) plan.notes.push('The quality score could not be measured for this file; used the fixed quality setting instead.');
+  if (isReplace(s)) {
+    const sub = lostSubs(item, s, plan);
+    if (sub.lost) {
+      log(`#${job.id} not overwritten: ${sub.lost} subtitle track(s) cannot go into ${plan.ext}`);
+      return send('job', { id: job.id, state: 'done', pct: 100, label: '–', outPath: item.path, outSize: item.probe.size, seconds: 0, notes: plan.notes, fellBack: [],
+        kept: `overwriting would lose ${sub.lost} subtitle track${sub.lost === 1 ? '' : 's'} that ${plan.ext.toUpperCase()} cannot hold; choose MKV to keep ${sub.lost === 1 ? 'it' : 'them'}`, auto });
+    }
+  }
   const finalOut = outputPath(item, s, plan.ext);
   reserved.add(finalOut.toLowerCase());
   const tmpOut = path.join(path.dirname(finalOut), `~ff-${process.pid}-${job.id}.${plan.ext}`);
-  tmpOutputs.add(tmpOut);
+  tmpOutputs.add(tmpOut); saveJournal();
   const t0 = Date.now(); let lastErr = '', fellBack = [];
   const attempts = auto && auto.label
     ? [...plan.attempts.filter((a) => a.label === auto.label), ...plan.attempts.filter((a) => a.label !== auto.label)]
@@ -797,7 +880,7 @@ async function runJob(job, lane) {
     try { fs.unlinkSync(tmpOut); } catch {}
     log(`#${job.id} error: ${e.message}`);
     send('job', { id: job.id, state: 'error', msg: e.message });
-  } finally { reserved.delete(finalOut.toLowerCase()); tmpOutputs.delete(tmpOut); }
+  } finally { reserved.delete(finalOut.toLowerCase()); tmpOutputs.delete(tmpOut); saveJournal(); }
 }
 
 async function startQueue(items, s, auto) {
@@ -926,7 +1009,16 @@ function previewFor(item, s) {
 }
 
 function wireIpc() {
-  ipcMain.handle('init', async () => {
+  // Only this app's own window may call in, and arguments must have the expected shape.
+  const handle = (ch, fn) => ipcMain.handle(ch, (e, ...a) => {
+    if (!win || win.isDestroyed() || e.sender !== win.webContents) throw new Error('blocked');
+    return fn(e, ...a);
+  });
+  const str = (x) => typeof x === 'string' && x.length > 0 && x.length < 32768;
+  const itemOk = (i) => !!i && str(i.path) && !!i.probe && typeof i.probe === 'object';
+  let initLogged = false;
+  handle('init', async () => {
+    if (!initLogged) { initLogged = true; log(`startup: interface ready ${Date.now() - T_LAUNCH} ms after launch`); }
     // never make the window wait for ffmpeg: on a fresh unzip the virus scanner can hold ffmpeg.exe for many seconds
     if (!ffVersionPromise) {
       ffVersionPromise = Promise.all([
@@ -949,31 +1041,31 @@ function wireIpc() {
       });
     }
     loadUndo();
-    return { undo: undoLog.entries.length, settings, caps, version: APP_VERSION, ffmpeg: ffVersionLine ? ffVersionLine.replace(/ Copyright.*/, '') : null, ffChecked, ffMissing, ffUpgrade: lastFfUpgrade, defaults: B.DEFAULTS, ffmpegPath: FFMPEG };
+    return { recovered, undo: undoLog.entries.length, settings, caps, version: APP_VERSION, ffmpeg: ffVersionLine ? ffVersionLine.replace(/ Copyright.*/, '') : null, ffChecked, ffMissing, ffUpgrade: lastFfUpgrade, defaults: B.DEFAULTS, ffmpegPath: FFMPEG };
   });
-  ipcMain.handle('add-paths', (_e, paths) => addPaths(paths));
-  ipcMain.handle('pick-files', async () => {
+  handle('add-paths', (_e, paths) => addPaths(Array.isArray(paths) ? paths.filter(str).slice(0, 100000) : []));
+  handle('pick-files', async () => {
     const r = await dialog.showOpenDialog(win, { properties: ['openFile', 'multiSelections'],
       filters: [{ name: 'Video and audio', extensions: [...MEDIA_EXT] }, { name: 'All files', extensions: ['*'] }] });
     return r.canceled ? [] : addPaths(r.filePaths);
   });
-  ipcMain.handle('pick-folder', async () => {
+  handle('pick-folder', async () => {
     const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
     return r.canceled ? [] : addPaths(r.filePaths);
   });
-  ipcMain.handle('pick-outdir', async () => {
+  handle('pick-outdir', async () => {
     const r = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'] });
     return r.canceled ? null : r.filePaths[0];
   });
-  ipcMain.handle('preview', (_e, item, s) => previewFor(item, s));
-  ipcMain.handle('compare', (_e, item, s, opts) => comparePreview(item, s, opts));
-  ipcMain.handle('compare-close', () => clearCompare());
-  ipcMain.handle('compare-play', () => { try { const f = fs.readdirSync(cmpDir()).find((n) => /^sample\./.test(n)); if (f) shell.openPath(path.join(cmpDir(), f)); } catch {} });
-  ipcMain.handle('undo', () => undoReplace());
-  ipcMain.handle('ff-check', async () => { const r = await checkFfmpegUpdate(false); return r; });
-  ipcMain.handle('ff-upgrade', async () => runFfmpegUpgrade(null, false));
-  ipcMain.handle('ff-page', () => { shell.openExternal(FF_PAGE); const d = path.dirname(FFMPEG); shell.openPath(d && fs.existsSync(d) ? d : ffDir()); });
-  ipcMain.handle('watch', async (_e, on, s) => {
+  handle('preview', (_e, item, s) => previewFor(itemOk(item) ? item : null, s));
+  handle('compare', (_e, item, s, opts) => comparePreview(itemOk(item) ? item : null, s, opts));
+  handle('compare-close', () => clearCompare());
+  handle('compare-play', () => { try { const f = fs.readdirSync(cmpDir()).find((n) => /^sample\./.test(n)); if (f) shell.openPath(path.join(cmpDir(), f)); } catch {} });
+  handle('undo', () => undoReplace());
+  handle('ff-check', async () => { const r = await checkFfmpegUpdate(false); return r; });
+  handle('ff-upgrade', async () => runFfmpegUpgrade(null, false));
+  handle('ff-page', () => { shell.openExternal(FF_PAGE); const d = path.dirname(FFMPEG); shell.openPath(d && fs.existsSync(d) ? d : ffDir()); });
+  handle('watch', async (_e, on, s) => {
     if (!on) { stopWatch(); return { dir: '' }; }
     const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'], title: 'Folder to watch', defaultPath: (s && s.watchDir) || undefined });
     if (r.canceled) return { dir: watchDir };
@@ -985,7 +1077,8 @@ function wireIpc() {
     }
     startWatch(r.filePaths[0]); watchReplaceOk = replaceMode; return { dir: watchDir };
   });
-  ipcMain.handle('start', (_e, items, s, auto) => {
+  handle('start', (_e, items, s, auto) => {
+    if (!Array.isArray(items) || !items.every(itemOk) || !s || typeof s !== 'object') return false;
     cancelCompare();
     if (busy || queue.length || running.size || ffMissing || swapping) return false;
     if (s && s.outMode === 'replace' && s.mode !== 'audio' && !process.env.FRAMEFORGE_SELFTEST && !(auto && watchReplaceOk && watcher)) {
@@ -999,26 +1092,31 @@ function wireIpc() {
     }
     startQueue(items, s, auto === true); return true;
   });
-  ipcMain.handle('cancel', () => cancelAll());
-  ipcMain.handle('save-settings', (_e, s) => { settings = Object.assign({ lastFfCheck: settings.lastFfCheck, hwCache: settings.hwCache }, s); saveSettings(); });
-  ipcMain.handle('detect', () => { for (const k of Object.keys(pathStats)) delete pathStats[k]; capsPromise = detectHardware(true); return capsPromise; });
-  ipcMain.handle('reveal', (_e, p) => { if (p && fs.existsSync(p)) shell.showItemInFolder(p); });
-  ipcMain.handle('open-log', () => shell.openPath(logFile()));
-  ipcMain.handle('about', () => ({
+  handle('cancel', () => cancelAll());
+  handle('save-settings', (_e, s) => { if (!s || typeof s !== 'object') return; settings = Object.assign({ lastFfCheck: settings.lastFfCheck, hwCache: settings.hwCache }, s); saveSettings(); });
+  handle('detect', () => { for (const k of Object.keys(pathStats)) delete pathStats[k]; capsPromise = detectHardware(true); return capsPromise; });
+  handle('reveal', (_e, p) => { if (str(p) && fs.existsSync(p)) shell.showItemInFolder(p); });
+  handle('open-log', () => shell.openPath(logFile()));
+  handle('about', () => ({
     version: APP_VERSION, year: new Date().getFullYear(),
     ffmpeg: ffVersionLine ? ffVersionLine.replace(/ Copyright.*/, '').replace(/^ffmpeg version /, '') : null, ffmpegPath: FFMPEG,
     data: app.getPath('userData'), portable: !!PORTABLE,
   }));
-  ipcMain.handle('open-data', () => shell.openPath(app.getPath('userData')));
+  handle('open-data', () => shell.openPath(app.getPath('userData')));
   // only these fixed addresses can be opened from the About box
-  ipcMain.handle('open-url', (_e, key) => { const u = { repo: 'https://github.com/iyenice/frameforge' }[key]; if (u) shell.openExternal(u); });
-  ipcMain.handle('open-ffdir', () => { const d = path.dirname(FFMPEG); shell.openPath(d && fs.existsSync(d) ? d : ffDir()); });
+  handle('open-url', (_e, key) => { const u = { repo: 'https://github.com/iyenice/frameforge' }[key]; if (u) shell.openExternal(u); });
+  handle('open-ffdir', () => { const d = path.dirname(FFMPEG); shell.openPath(d && fs.existsSync(d) ? d : ffDir()); });
 }
 
 function createWindow() {
-  win = new BrowserWindow({ width: 1280, height: 820, minWidth: 1000, minHeight: 640, backgroundColor: '#14161a', show: false,
+  // Fit the usable screen: on a 1366x768 laptop at 125% or a 1080p laptop at 150% the usual size would put the
+  // Start button below the taskbar. The frame adds about 40 px around the page.
+  let wa = { width: 1920, height: 1080 };
+  try { wa = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workAreaSize; } catch {}
+  const minW = Math.min(1000, wa.width), minH = Math.min(560, wa.height - 40);
+  win = new BrowserWindow({ width: Math.max(minW, Math.min(1280, wa.width - 40)), height: Math.max(minH, Math.min(820, wa.height - 40)), minWidth: minW, minHeight: minH, center: true, backgroundColor: '#14161a', show: false,
     autoHideMenuBar: true, title: 'FrameForge', icon: path.join(__dirname, 'icon.png'),
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false } });
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
   win.setMenuBarVisibility(false);
   win.loadFile(path.join(__dirname, 'index.html'));
   win.once('ready-to-show', () => {
@@ -1048,10 +1146,10 @@ else {
       if (!/^(src|out)-\d\.png$/.test(name)) return new Response('', { status: 404 });
       return net.fetch(pathToFileURL(path.join(cmpDir(), name)).toString());
     });
-    loadSettings(); wireIpc(); createWindow();
+    loadSettings(); recovered = recoverInterrupted(); wireIpc(); createWindow();
     log(`start ${APP_VERSION} ffmpeg=${FFMPEG} data=${app.getPath('userData')}${PORTABLE ? ' (portable)' : ' (not portable: the folder next to FrameForge.exe cannot be written)'}${PORTABLE && PORTABLE.migrated.length ? ' took over ' + PORTABLE.migrated.join(', ') + ' from the old settings folder' : ''}`);
     try { fs.mkdirSync(tempDir(), { recursive: true }); } catch {}
-    capsPromise = detectHardware();
+    capsPromise = detectHardware().then((c) => { log(`startup: hardware check done ${Date.now() - T_LAUNCH} ms after launch`); return c; });
     if (process.env.FRAMEFORGE_WATCH) setTimeout(() => startWatch(process.env.FRAMEFORGE_WATCH), 1500); // tests only
     if (process.env.FRAMEFORGE_SELFTEST) require('./selftest')(win, app);
   });

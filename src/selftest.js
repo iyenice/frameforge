@@ -33,7 +33,7 @@ module.exports = async function (win, app) {
       await sleep(400);
       if (step.name) await shot(step.name);
       result.steps.push({ name: step.name, items: await js('window.__test.S.items.map(i => ({name:i.name,state:i.state,label:i.label,msg:i.msg||i.error,outPath:i.outPath,outSize:i.outSize,quality:i.quality,kept:i.kept,auto:i.auto,secondPass:i.secondPass,smart:i.smart,placeNote:i.placeNote,fellBack:i.fellBack,notes:i.notes}))'),
-        cmd: await js('document.querySelector("#cmd").textContent'), summary: await js('document.querySelector("#summary").textContent'), chips: await js('document.querySelector("#chips").textContent') });
+        caps: await js('JSON.stringify(window.__test.S.caps)'), undo: await js('window.__test.S.undoCount || 0'), cmd: await js('document.querySelector("#cmd").textContent'), summary: await js('document.querySelector("#summary").textContent'), chips: await js('document.querySelector("#chips").textContent') });
     }
   } catch (e) { result.error = String(e && e.stack || e); }
   fs.writeFileSync(path.join(cfg.outDir, 'result.json'), JSON.stringify(result, null, 1));

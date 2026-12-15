@@ -306,7 +306,7 @@ function updateFooter() {
     const allDone = ok.filter((i) => i.state === 'done').length;
     $('#summary').textContent = upgBusy ? upgradeProgressText(S.ffUpgrade)
       : ffMissing ? (S.ffUpgrade && S.ffUpgrade.stage === 'error' ? `ffmpeg download failed (${S.ffUpgrade.error}) — click "Download ffmpeg" to retry` : 'ffmpeg is missing — click "Download ffmpeg" to install it')
-      : !S.items.length ? (S.ffmpeg || 'Getting ffmpeg ready…')
+      : !S.items.length ? (S.notice || S.ffmpeg || 'Getting ffmpeg ready…')
       : allDone && !p.length && inB ? `${allDone} done  ·  ${fmtSize(inB)} → ${fmtSize(outB)} (${Math.round((outB / inB - 1) * 100)}%)`
       : `${ok.length} file${ok.length === 1 ? '' : 's'}  ·  ${fmtSize(ok.reduce((a, i) => a + i.probe.size, 0))}` + (allDone ? `  ·  ${allDone} done` : '');
   } else {
@@ -408,6 +408,7 @@ function wireCompare() {
 
 // ---------- actions ----------
 function addItems(items, fromWatch) {
+  S.notice = '';
   const byPath = new Map(S.items.map((i, idx) => [i.path.toLowerCase(), idx]));
   for (const it of items) {
     const key = it.path.toLowerCase();
@@ -603,6 +604,7 @@ window.addEventListener('unhandledrejection', (e) => fatal(e.reason));
   const upgTxt = S.ffUpgrade && !['done', 'deferred'].includes(S.ffUpgrade.stage) ? upgradeProgressText(S.ffUpgrade) : '';
   $('#ffInfo').textContent = upgTxt || ((S.ffmpeg || (S.ffChecked ? 'ffmpeg not installed' : 'Reading ffmpeg version…')) + '  ·  ' + S.ffmpegPath);
   fillPresets(); writeForm(); refreshUi(); renderChips(); wire(); renderList(); updatePreview();
+  if (init.recovered && init.recovered.length) $('#summary').textContent = S.notice = `Finished ${init.recovered.length} overwrite${init.recovered.length === 1 ? '' : 's'} cut off when FrameForge last closed (${init.recovered.join(', ')}). Undo can still put the original${init.recovered.length === 1 ? '' : 's'} back.`;
   window.__ready = true;
 })();
 
