@@ -16,15 +16,20 @@ function freeName(file) { const ext = path.extname(file), base = file.slice(0, -
 // name is removed. Where links are not supported (FAT/exFAT drives, some shares) it falls back to check-then-rename,
 // which leaves a window of a few milliseconds. Returns the name actually used.
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-function placeNoReplace(src, dst, log) {
+// opts.exact: never use another name, fail instead (restoring an original); opts.onName(name): called before each try,
+// so the caller can record the name before the file appears there.
+function placeNoReplace(src, dst, log, opts) {
+  const o = opts || {};
+  const taken = () => { if (o.exact) throw Object.assign(new Error('a file already exists at ' + dst), { code: 'EEXIST' }); const f = freeName(dst); if (!f) throw new Error('no free name for ' + dst); if (log) log('destination taken, saving as ' + f); dst = f; };
   for (let tries = 0; tries < 1000; tries++) {
-    if (lst(dst)) { const f = freeName(dst); if (!f) throw new Error('no free name for ' + dst); if (log) log('destination taken, saving as ' + f); dst = f; continue; }
+    if (lst(dst)) { taken(); continue; }
+    if (o.onName) o.onName(dst);
     try { fs.linkSync(src, dst); }
     catch (e) {
-      if (e.code === 'EEXIST') continue;
+      if (e.code === 'EEXIST') { taken(); continue; }
       // no hard links here: last-moment check, then rename (retrying while a scanner holds the file)
       for (let i = 0; ; i++) {
-        if (lst(dst)) break;
+        if (lst(dst)) { taken(); break; }
         try { fs.renameSync(src, dst); return dst; }
         catch (e2) {
           if (e2.code === 'EXDEV') { fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL); fs.unlinkSync(src); return dst; }
@@ -66,6 +71,8 @@ function settleReplace(r, ctx) {
     if (tmpOurs) fs.unlinkSync(r.tmp);
     log('recovery: overwrite of ' + r.original + ' had not started; original kept'); return 'nothing';
   }
+  // 2a. crash between linking the result to its name and removing the temp name: both are the same file
+  if (tmpOurs) { const a = lst(r.tmp), b = lst(r.final); if (a && b && b.isFile() && a.ino && a.ino === b.ino && a.dev === b.dev) { fs.unlinkSync(r.tmp); addUndo(ctx, r, r.final, where, backup); log('recovery: overwrite of ' + r.original + ' was complete; temp name removed'); return 'done'; } }
   // 2. the result is already in place: only Undo may be missing
   if (sizeOf(r.final) === r.size && !tmpOurs) { addUndo(ctx, r, r.final, where, backup); log('recovery: overwrite of ' + r.original + ' was complete; Undo recorded'); return 'done'; }
   // 3. the checked result still waits in its temp file: put it in place (or beside a file that appeared there)
@@ -76,7 +83,7 @@ function settleReplace(r, ctx) {
   // 4. no result anywhere: bring the original back
   if (!lst(r.original)) {
     const src = where === 'folder' ? (backupOk() ? { data: folderCopy } : null) : recycleFind(r.original, r.at);
-    if (src) { fs.renameSync(src.data, r.original); if (src.info) { try { fs.unlinkSync(src.info); } catch {} } log('recovery: no result found; original restored ' + r.original); return 'nothing'; }
+    if (src) { placeNoReplace(src.data, r.original, log, { exact: true }); if (src.info) { try { fs.unlinkSync(src.info); } catch {} } log('recovery: no result found; original restored ' + r.original); return 'nothing'; }
   }
   log('recovery: could not settle overwrite of ' + r.original + ' yet (original not found); will retry'); return 'open';
 }

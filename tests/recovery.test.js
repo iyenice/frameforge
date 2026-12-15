@@ -217,4 +217,13 @@ t('recovery placing a result also never replaces a file that appeared (hard link
   w.rec({ tmp: [], replace: [{ original: o, tmp, tmpSince: since(), final: fin, size: RESULT.length, at: Date.now(), where: 'bin' }] });
   w.run(); assert.strictEqual(fs.readFileSync(fin, 'utf8'), 'user'); assert.strictEqual(fs.readFileSync(path.join(w.media, 'a (1).mp4'), 'utf8'), RESULT);
 });
+t('crash after the result was linked into place but before the temp name was removed: no duplicate, one Undo', () => {
+  const w = world(); const o = path.join(w.media, 'a.mov'); const tmp = w.file('~ff-1-1.mp4', RESULT); const fin = path.join(w.media, 'a.mp4'); fs.linkSync(tmp, fin); fs.writeFileSync(path.join(w.bin, 'a.mov'), ORIG);
+  w.rec({ tmp: [], replace: [{ original: o, tmp, tmpSince: since(), final: fin, size: RESULT.length, at: Date.now(), where: 'bin' }] });
+  w.run(); assert.deepStrictEqual(fs.readdirSync(w.media).sort(), ['a.mp4']); assert.strictEqual(w.undo.entries.length, 1);
+});
+t('restoring an original never replaces a file now at its name (exact placement fails instead)', () => {
+  const w = world(); const src = w.file('orig-copy.mov', ORIG); const dst = w.file('a.mov', 'new file');
+  assert.throws(() => R.placeNoReplace(src, dst, null, { exact: true })); assert.strictEqual(fs.readFileSync(dst, 'utf8'), 'new file'); assert(fs.existsSync(src));
+});
 console.log(`${pass} passed, ${fail} failed`); fs.rmSync(ROOT, { recursive: true, force: true }); process.exit(fail ? 1 : 0);

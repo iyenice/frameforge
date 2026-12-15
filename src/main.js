@@ -261,6 +261,8 @@ function saveJournal() {
   } catch (e) { log('journal save failed: ' + e.message); }
 }
 const { lst, ownTemp, writeAtomic, placeNoReplace, recoverInterrupted: recoverJournal } = require('./recovery');
+// test-only fault injection: ignored in the packaged app unless it runs a self-test
+const FAULT = (!app.isPackaged || process.env.FRAMEFORGE_SELFTEST) ? (process.env.FRAMEFORGE_FAULT || '') : '';
 function recoverInterrupted() {
   loadUndo();
   const r = recoverJournal(journalFile(), { undo: undoLog, saveUndo, recycleFind: (...a) => require('./recycle').recycleFind(...a), log });
@@ -494,7 +496,7 @@ function lostSubs(item, s, plan) {
 // decoding without a single error. Only a full decode finds damage in the middle of a file (MP4 has no checksums);
 // it costs roughly the time of playing the file at high speed and is done only for overwrites.
 async function checkResult(item, plan, tmpOut, pr, job) {
-  const fault = process.env.FRAMEFORGE_FAULT || '';
+  const fault = FAULT;
   if (/^corrupt-(begin|mid|end)$/.test(fault)) { // tests only: damage the result before it is checked
     const n = fs.statSync(tmpOut).size, at = { begin: 0.02, mid: 0.5, end: 0.97 }[fault.slice(8)];
     const fd = fs.openSync(tmpOut, 'r+'); fs.writeSync(fd, require('crypto').randomBytes(65536), 0, 65536, Math.floor(n * at)); fs.closeSync(fd);
@@ -525,7 +527,7 @@ async function checkResult(item, plan, tmpOut, pr, job) {
   if (job) send('job', { id: job.id, state: 'running', pct: 0, label, fps: 0, speed: 0, eta: null });
   // stoppable like a conversion: Stop or closing the app ends the check and keeps the original
   const t = await new Promise((resolve) => {
-    const child = spawn(FFMPEG, ['-v', 'error', '-nostdin', '-nostats', '-progress', 'pipe:1', '-i', tmpOut, ...(pr.video ? ['-map', '0:v:0'] : []), ...(pr.audio.length ? ['-map', '0:a'] : []), '-f', 'null', '-'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(FFMPEG, ['-v', 'warning', '-nostdin', '-nostats', '-progress', 'pipe:1', '-i', tmpOut, ...(pr.video ? ['-map', '0:v:0'] : []), ...(pr.audio.length ? ['-map', '0:a'] : []), '-f', 'null', '-'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     running.add(child); let err = '', last = 0;
     if (fault === 'cancel-in-check') { fs.writeFileSync(tmpOut + '.checkpid', String(child.pid)); setTimeout(() => cancelAll(), 150); } // tests only: Stop pressed during the check
     child.stdout.on('data', (d) => {
@@ -561,7 +563,7 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
   const jr = { original: item.path, tmp: tmpOut, tmpSince: tmpOutputs.get(tmpOut) || 0, final: finalOut, size, at: rec.at, where: 'bin', origSize: ost ? ost.size : -1, origMtime: ost ? ost.mtimeMs : 0 };
   journal.replace.push(jr); saveJournal();
   const settle = () => { const i = journal.replace.indexOf(jr); if (i >= 0) journal.replace.splice(i, 1); saveJournal(); };
-  const fault = (at) => { if (process.env.FRAMEFORGE_FAULT === at) process.kill(process.pid, 'SIGKILL'); }; // tests only: simulate a hard crash here
+  const fault = (at) => { if (FAULT === at) process.kill(process.pid, 'SIGKILL'); }; // tests only: simulate a hard crash here
   fault('before-trash');
   try { if (process.env.FRAMEFORGE_NO_TRASH) throw new Error('test'); await shell.trashItem(item.path); }
   catch {
@@ -578,23 +580,24 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
       if (madeKeep) { try { fs.rmdirSync(path.join(path.dirname(item.path), 'FrameForge originals')); } catch {} }
       settle();
       const alt = outputPath(item, Object.assign({}, s, { outMode: 'same' }), plan.ext);
-      await moveFile(tmpOut, alt);
-      return { out: alt, note: 'The original could not be moved (' + e.code + '), so the result was saved next to it.' };
+      const altUsed = placeNoReplace(tmpOut, alt, log);
+      return { out: altUsed, note: 'The original could not be moved (' + e.code + '), so the result was saved next to it.' };
     }
   }
   fault('after-trash');
   try {
-    if (/^fail-place/.test(process.env.FRAMEFORGE_FAULT || '')) throw Object.assign(new Error('test: busy'), { code: 'EBUSY' }); // tests only
-    if (process.env.FRAMEFORGE_FAULT === 'taken-at-place') fs.writeFileSync(finalOut, 'another program'); // tests only: appears at the last moment
-    const used = placeNoReplace(tmpOut, finalOut, log);
-    if (used !== finalOut) { jr.final = used; saveJournal(); finalOut = used; rec.placed = used; note = (note ? note + ' ' : '') + `A file named ${path.basename(jr.final)} appeared meanwhile, so the result is saved as ${path.basename(used)}.`; }
+    if (/^fail-place/.test(FAULT || '')) throw Object.assign(new Error('test: busy'), { code: 'EBUSY' }); // tests only
+    if (FAULT === 'taken-at-place') fs.writeFileSync(finalOut, 'another program'); // tests only: appears at the last moment
+    const wanted = finalOut;
+    const used = placeNoReplace(tmpOut, finalOut, log, { onName: (n) => { if (n !== jr.final) { jr.final = n; saveJournal(); } } });
+    if (used !== finalOut) { finalOut = used; rec.placed = used; note = (note ? note + ' ' : '') + `A file named ${path.basename(wanted)} appeared meanwhile, so the result is saved as ${path.basename(used)}.`; }
   } catch (e) {
     // Original was already moved out of the way; try to restore it before reporting the error.
     let restoredOrig = false;
     try {
-      if (process.env.FRAMEFORGE_FAULT === 'fail-place-norestore') throw new Error('test'); // tests only
+      if (FAULT === 'fail-place-norestore') throw new Error('test'); // tests only
       const back = rec.where === 'folder' ? (fs.existsSync(rec.backup) ? { data: rec.backup } : null) : recycleFind(rec.original, rec.at);
-      if (back) { await moveFile(back.data, rec.original); if (back.info) { try { fs.unlinkSync(back.info); } catch {} } restoredOrig = true; }
+      if (back) { placeNoReplace(back.data, rec.original, log, { exact: true }); if (back.info) { try { fs.unlinkSync(back.info); } catch {} } restoredOrig = true; }
     } catch {}
     if (!restoredOrig) {
       // the original is only in the Recycle Bin or the originals folder now, and the checked result may be the only
@@ -639,7 +642,7 @@ async function undoReplace() {
         if (fs.statSync(e.placed).size !== e.size) throw new Error('the converted file was changed since');
         aside = e.placed + '.ff-undo'; await moveFile(e.placed, aside);
       }
-      try { await moveFile(src.data, e.original); }
+      try { placeNoReplace(src.data, e.original, log, { exact: true }); }
       catch (err) { if (aside) { try { await moveFile(aside, e.placed); } catch {} } throw err; }
       if (src.info) { try { fs.unlinkSync(src.info); } catch {} }
       if (aside) { try { await shell.trashItem(aside); } catch { try { fs.unlinkSync(aside); } catch {} } }
@@ -903,7 +906,7 @@ async function runJob(job, lane) {
             const res = await replaceOriginal(item, s, plan, tmpOut, finalOut, size, job);
             if (res.kept) { kept = res.kept; placed = item.path; } else placed = res.out;
             if (res.note) placeNote = res.note;
-          } else { if (process.env.FRAMEFORGE_FAULT === 'taken-at-place') fs.writeFileSync(finalOut, 'another program'); placed = placeNoReplace(tmpOut, finalOut, log); }
+          } else { if (FAULT === 'taken-at-place') fs.writeFileSync(finalOut, 'another program'); placed = placeNoReplace(tmpOut, finalOut, log); }
         } finally { placing--; }
         try { const pst = fs.statSync(placed); produced.set(placed.toLowerCase(), { size: pst.size, mtime: pst.mtimeMs }); } catch {}
         log(`#${job.id} done with "${attempt.label}" in ${seconds.toFixed(1)}s -> ${placed}${kept ? ' (original kept: ' + kept + ')' : ''}${quality ? ' ' + JSON.stringify(quality) : ''}`);

@@ -92,6 +92,7 @@ function lockFile(f) {
   return ps; // could not confirm the lock; the check below still requires the original to be untouched
 }
 function main() {
+  if (['settings.json', 'last-replace.json', 'frameforge.log'].some((n) => fs.existsSync(path.join(DATA, n)))) { console.log('Refusing to run: ' + DATA + ' already holds FrameForge data. Use an empty folder.'); return finish(); }
   fs.mkdirSync(DATA, { recursive: true });
   // start the test data empty: with these two present, FrameForge does not take over settings or Undo list from %APPDATA%
   fs.writeFileSync(path.join(DATA, 'settings.json'), '{}'); fs.writeFileSync(path.join(DATA, 'last-replace.json'), '{"started":0,"entries":[]}');
