@@ -93,6 +93,8 @@ function lockFile(f) {
 }
 function main() {
   fs.mkdirSync(DATA, { recursive: true });
+  // start the test data empty: with these two present, FrameForge does not take over settings or Undo list from %APPDATA%
+  fs.writeFileSync(path.join(DATA, 'settings.json'), '{}'); fs.writeFileSync(path.join(DATA, 'last-replace.json'), '{"started":0,"entries":[]}');
   lines.push('FrameForge Windows qualification — ' + new Date().toString(), 'App folder: ' + APPDIR, 'Work folder: ' + WORK, 'Data folder for the test runs: ' + DATA, '');
   say('INFO', 'machine', `${os.cpus().length} threads, ${os.cpus()[0] && os.cpus()[0].model}, ${Math.round(os.totalmem() / 2 ** 30)} GB, Windows ${os.release()}`);
   check('bundled ffmpeg and ffprobe run', run(FF, ['-version']).status === 0 && run(FP, ['-version']).status === 0, FF);
@@ -107,6 +109,9 @@ function main() {
 
   // 1) start-up and hardware
   const r0 = app([{ js: "document.querySelector('#summary').textContent = JSON.stringify({ dpr: devicePixelRatio, w: outerWidth, h: outerHeight, aw: screen.availWidth, ah: screen.availHeight }); 0", name: 'start' }]);
+  // safety: the app must really be using the disposable data folder before anything else runs (Undo is tested later)
+  if (!fs.existsSync(path.join(DATA, 'frameforge.log'))) { say('FAIL', 'app is using the test data folder', 'no log in ' + DATA + '; stopping so nothing touches your real FrameForge data'); return finish(); }
+  check('app is using the test data folder (your own settings and Undo list are not used)', /data=/.test(fs.readFileSync(path.join(DATA, 'frameforge.log'), 'utf8')));
   const caps = r0.res ? JSON.parse(r0.res.steps[0].caps || '{}') : {};
   let scr = {}; try { scr = JSON.parse(r0.res.steps[0].summary); } catch {}
   say('INFO', 'display', `scaling ${Math.round((scr.dpr || 0) * 100)}%, window ${scr.w}x${scr.h}, usable screen ${scr.aw}x${scr.ah}`);

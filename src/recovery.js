@@ -7,7 +7,8 @@ const lst = (f) => { try { return fs.lstatSync(f); } catch { return null; } };
 const isFileAt = (f) => { const st = lst(f); return !!st && st.isFile(); };
 const sizeOf = (f) => { const st = lst(f); return st && st.isFile() ? st.size : -1; };
 // a temp result this app wrote: listed, temp name, a plain file (not a link or folder), changed after the job began
-const ownTemp = (f, since) => TMP_NAME.test(path.basename(String(f || ''))) && (() => { const st = lst(f); return !!st && st.isFile() && !st.isSymbolicLink() && st.mtimeMs >= (Number(since) || 0) - 2000; })();
+// (10 minutes of leeway for a file server whose clock is behind)
+const ownTemp = (f, since) => TMP_NAME.test(path.basename(String(f || ''))) && (() => { const st = lst(f); return !!st && st.isFile() && !st.isSymbolicLink() && st.mtimeMs >= (Number(since) || 0) - 600000; })();
 const sameFile = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 function freeName(file) { const ext = path.extname(file), base = file.slice(0, -ext.length); for (let i = 1; i < 1000; i++) { const c = `${base} (${i})${ext}`; if (!lst(c)) return c; } return null; }
 function undoHas(undo, r, placed) { return undo.entries.some((e) => e.at === r.at && sameFile(e.placed, placed)); }
@@ -18,11 +19,20 @@ function settleReplace(r, ctx) {
   if (!r || typeof r.original !== 'string' || typeof r.final !== 'string' || typeof r.tmp !== 'string' || ![r.original, r.final, r.tmp].every((x) => path.isAbsolute(x))) return 'nothing';
   if (!fs.existsSync(path.dirname(r.original))) { log('recovery: folder not reachable now, will retry: ' + path.dirname(r.original)); return 'open'; }
   const same = sameFile(r.final, r.original);
-  const tmpOurs = ownTemp(r.tmp, r.tmpSince);
+  // the checked result: our temp name and timing, or our temp name and exactly the size that was checked
+  const tmpOurs = ownTemp(r.tmp, r.tmpSince) || (TMP_NAME.test(path.basename(r.tmp)) && (() => { const st = lst(r.tmp); return !!st && st.isFile() && st.size === r.size; })());
+  // where the original went is recorded before it is moved; older records without it fall back to a guess
   const folderCopy = r.backup || path.join(path.dirname(r.original), 'FrameForge originals', path.basename(r.original));
   const where = r.where || (isFileAt(folderCopy) ? 'folder' : 'bin');
   const backup = where === 'folder' ? folderCopy : undefined;
+  const backupOk = () => isFileAt(folderCopy) && (r.origSize == null || r.origSize < 0 || sizeOf(folderCopy) === r.origSize);
   const origHere = isFileAt(r.original);
+  // the file at the original's place is the original itself (same size and time as when the overwrite began)
+  const isOriginal = origHere && r.origSize >= 0 && (() => { const st = lst(r.original); return st.size === r.origSize && Math.abs(st.mtimeMs - r.origMtime) < 2; })();
+  if (isOriginal) {
+    if (tmpOurs) fs.unlinkSync(r.tmp);
+    log('recovery: original of ' + r.original + ' is in place; nothing to finish'); return 'nothing';
+  }
   // 1. the original never left: drop the unused result (the original is the valid copy)
   if (origHere && (!same || tmpOurs)) {
     if (tmpOurs) fs.unlinkSync(r.tmp);
@@ -39,7 +49,7 @@ function settleReplace(r, ctx) {
   }
   // 4. no result anywhere: bring the original back
   if (!lst(r.original)) {
-    const src = where === 'folder' ? (isFileAt(folderCopy) ? { data: folderCopy } : null) : recycleFind(r.original, r.at);
+    const src = where === 'folder' ? (backupOk() ? { data: folderCopy } : null) : recycleFind(r.original, r.at);
     if (src) { fs.renameSync(src.data, r.original); if (src.info) { try { fs.unlinkSync(src.info); } catch {} } log('recovery: no result found; original restored ' + r.original); return 'nothing'; }
   }
   log('recovery: could not settle overwrite of ' + r.original + ' yet (original not found); will retry'); return 'open';
@@ -77,4 +87,4 @@ function recoverInterrupted(file, ctx) {
   try { if (keep.length || leftTmp.length) writeAtomic(journalFile(), JSON.stringify({ tmp: leftTmp, replace: keep })); else fs.rmSync(journalFile(), { force: true }); } catch {}
   return { done, open, keep, leftTmp };
 }
-module.exports = { TMP_NAME, lst, ownTemp, writeAtomic, settleReplace, recoverInterrupted };
+module.exports = { TMP_NAME, lst, ownTemp, writeAtomic, freeName, settleReplace, recoverInterrupted };

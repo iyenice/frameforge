@@ -166,4 +166,34 @@ t('odd records (wrong types, missing fields) are ignored without harm', () => {
   w.rec({ tmp: [42, null, { path: 7 }, 'relative/~ff-1-1.mp4'], replace: [null, 5, { original: 3 }, { original: u }] });
   w.run(); assert.strictEqual(fs.readFileSync(u, 'utf8'), ORIG);
 });
+console.log('review findings (regressions)');
+t('an older file of the same name in "FrameForge originals" is never mistaken for this original', () => {
+  const w = world(); const o = path.join(w.media, 'IMG_0001.MOV'); const keep = path.join(w.media, 'FrameForge originals'); fs.mkdirSync(keep);
+  const stale = path.join(keep, 'IMG_0001.MOV'); fs.writeFileSync(stale, 'an older, different video'); const hs = sha(stale);
+  fs.writeFileSync(path.join(w.bin, 'IMG_0001.MOV'), ORIG);
+  w.rec({ tmp: [], replace: [{ original: o, tmp: path.join(w.media, '~ff-1-1.mp4'), tmpSince: since(), final: path.join(w.media, 'IMG_0001.mp4'), size: RESULT.length, at: Date.now(), where: 'bin', origSize: ORIG.length, origMtime: 1 }] });
+  w.run();
+  assert.strictEqual(fs.readFileSync(o, 'utf8'), ORIG, 'the real original came back from the bin'); assert.strictEqual(sha(stale), hs, 'the older file is untouched');
+  const w2 = world(); const o2 = path.join(w2.media, 'IMG_0001.MOV'); fs.mkdirSync(path.join(w2.media, 'FrameForge originals')); fs.writeFileSync(path.join(w2.media, 'FrameForge originals', 'IMG_0001.MOV'), 'older');
+  const tmp = w2.file('~ff-1-1.mp4', RESULT);
+  w2.rec({ tmp: [], replace: [{ original: o2, tmp, tmpSince: since(), final: path.join(w2.media, 'IMG_0001.mp4'), size: RESULT.length, at: Date.now(), where: 'bin', origSize: ORIG.length, origMtime: 1 }] });
+  w2.run();
+  assert.strictEqual(w2.undo.entries[0].where, 'bin'); assert(!w2.undo.entries[0].backup, 'Undo does not point at the older file');
+});
+t('recorded "originals folder" copy with the wrong size is not moved back as the original', () => {
+  const w = world(); const o = path.join(w.media, 'a.mov'); fs.mkdirSync(path.join(w.media, 'FrameForge originals')); const b = path.join(w.media, 'FrameForge originals', 'a.mov'); fs.writeFileSync(b, 'not it');
+  w.rec({ tmp: [], replace: [{ original: o, tmp: path.join(w.media, '~ff-1-1.mp4'), tmpSince: since(), final: path.join(w.media, 'a.mp4'), size: 5, at: Date.now(), where: 'folder', backup: b, origSize: ORIG.length, origMtime: 1 }] });
+  const r = w.run(); assert(fs.existsSync(b) && !fs.existsSync(o)); assert.deepStrictEqual(r.open, ['a.mov']);
+});
+t('same file name, original already moved back (crash right after a restore): settled, no false Undo', () => {
+  const w = world(); const o = w.file('a.mp4', ORIG); const st = fs.statSync(o);
+  w.rec({ tmp: [], replace: [{ original: o, tmp: path.join(w.media, '~ff-1-1.mp4'), tmpSince: since(), final: o, size: ORIG.length, at: Date.now(), where: 'bin', origSize: st.size, origMtime: st.mtimeMs }] });
+  const r = w.run(); assert.strictEqual(w.undo.entries.length, 0); assert.deepStrictEqual(r.open, []); assert.strictEqual(w.left(), null); assert.strictEqual(fs.readFileSync(o, 'utf8'), ORIG);
+});
+t('file server clock behind: the checked result is still recognised by its size and put in place', () => {
+  const w = world(); const o = path.join(w.media, 'a.mov'); fs.writeFileSync(path.join(w.bin, 'a.mov'), ORIG);
+  const tmp = w.file('~ff-1-1.mp4', RESULT, 30 * 60e3); // half an hour "older" than the job
+  w.rec({ tmp: [], replace: [{ original: o, tmp, tmpSince: Date.now(), final: path.join(w.media, 'a.mp4'), size: RESULT.length, at: Date.now(), where: 'bin' }] });
+  w.run(); assert.strictEqual(fs.readFileSync(path.join(w.media, 'a.mp4'), 'utf8'), RESULT); assert.strictEqual(w.undo.entries.length, 1);
+});
 console.log(`${pass} passed, ${fail} failed`); fs.rmSync(ROOT, { recursive: true, force: true }); process.exit(fail ? 1 : 0);

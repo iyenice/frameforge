@@ -187,4 +187,20 @@ check('record kept aside', glob.glob(D + '/ud/in-progress.unreadable-*.json') an
 st = [x for x in (res or {}).get('steps', []) if x.get('name') == 'start']
 check('the user is told', st and 'could not' in str(st[0].get('summary')).lower(), st and st[0].get('summary'))
 
+print('13. result cannot be put in place after the original moved away')
+D, (f,) = setup('failplace', [(S + '/h264_1080.mp4', 'clip.mov')]); h0 = sha(f)
+rc, res = app('failplace', [{"set": OVER, "add": [f]}, {"start": True, "name": "run"}], env={'FRAMEFORGE_FAULT': 'fail-place'})
+check('original put back when possible, nothing else left', os.path.isfile(f) and sha(f) == h0 and not leftovers(D + '/media'), glob.glob(D + '/media/**', recursive=True))
+D, (f,) = setup('failplace2', [(S + '/h264_1080.mp4', 'clip.mov')]); h0 = sha(f)
+rc, res = app('failplace2', [{"set": OVER, "add": [f]}, {"start": True, "name": "run"}], env={'FRAMEFORGE_FAULT': 'fail-place-norestore'})
+it = items(res, 'run')
+tmps = leftovers(D + '/media'); keepf = glob.glob(D + '/media/FrameForge originals/*')
+check('original not put back: the checked result is kept, not deleted', len(tmps) == 1 and decodes(tmps[0]) and keepf and sha(keepf[0]) == h0, (tmps, keepf))
+check('the row explains it', it and 'next start' in str(it[0].get('msg') or ''), it and it[0].get('msg'))
+rc, res = app('failplace2', [{"js": "0", "name": "next start"}])
+check('next start puts the result in place, Undo restores the original byte for byte',
+      os.path.isfile(D + '/media/clip.mp4') and not leftovers(D + '/media') and undo_entries(D) == 1)
+rc, res = app('failplace2', [{"js": "document.querySelector('#undoBtn').click(); 0", "waitJs": "document.querySelector('#summary').textContent.startsWith('Undo')", "name": "undo"}])
+check('... and Undo brings the original back', os.path.isfile(f) and sha(f) == h0)
+
 print(f'{ok} passed, {bad} failed'); sys.exit(1 if bad else 0)

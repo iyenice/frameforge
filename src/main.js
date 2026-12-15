@@ -28,13 +28,16 @@ const PORTABLE = (() => {
   try {
     fs.mkdirSync(root, { recursive: true });
     const probe = path.join(root, '.write-test'); fs.writeFileSync(probe, ''); fs.unlinkSync(probe);
-  } catch { return null; }
+  } catch (e) {
+    // an explicitly chosen data folder (tests, a second copy) must never fall back to the real settings and Undo list
+    if (process.env.FRAMEFORGE_DATA) { try { process.stderr.write('FRAMEFORGE_DATA not usable: ' + e.message + '\n'); } catch {} process.exit(3); }
+    return null;
+  }
   // first portable start after an older version: take over its settings and undo list (read only, nothing is deleted)
   const migrated = [];
   try {
     const old = app.getPath('userData');
-    // not for an explicitly chosen data folder (tests, a second copy): it must start empty, never with the real Undo list
-    if (!process.env.FRAMEFORGE_DATA && path.resolve(old) !== path.resolve(root)) for (const n of ['settings.json', 'last-replace.json']) {
+    if (path.resolve(old) !== path.resolve(root)) for (const n of ['settings.json', 'last-replace.json']) {
       const from = path.join(old, n), to = path.join(root, n);
       if (fs.existsSync(from) && !fs.existsSync(to)) { fs.copyFileSync(from, to); migrated.push(n); }
     }
@@ -257,7 +260,7 @@ function saveJournal() {
     writeAtomic(journalFile(), JSON.stringify(journal));
   } catch (e) { log('journal save failed: ' + e.message); }
 }
-const { lst, ownTemp, writeAtomic, recoverInterrupted: recoverJournal } = require('./recovery');
+const { lst, ownTemp, writeAtomic, freeName, recoverInterrupted: recoverJournal } = require('./recovery');
 function recoverInterrupted() {
   loadUndo();
   const r = recoverJournal(journalFile(), { undo: undoLog, saveUndo, recycleFind: (...a) => require('./recycle').recycleFind(...a), log });
@@ -540,7 +543,8 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
   const bad = await checkResult(item, plan, tmpOut, pr, job);
   if (bad) return drop(bad);
   let note = null; const rec = { original: item.path, placed: finalOut, size, at: Date.now(), where: 'bin' };
-  const jr = { original: item.path, tmp: tmpOut, tmpSince: tmpOutputs.get(tmpOut) || 0, final: finalOut, size, at: rec.at };
+  const ost = lst(item.path);
+  const jr = { original: item.path, tmp: tmpOut, tmpSince: tmpOutputs.get(tmpOut) || 0, final: finalOut, size, at: rec.at, where: 'bin', origSize: ost ? ost.size : -1, origMtime: ost ? ost.mtimeMs : 0 };
   journal.replace.push(jr); saveJournal();
   const settle = () => { const i = journal.replace.indexOf(jr); if (i >= 0) journal.replace.splice(i, 1); saveJournal(); };
   const fault = (at) => { if (process.env.FRAMEFORGE_FAULT === at) process.kill(process.pid, 'SIGKILL'); }; // tests only: simulate a hard crash here
@@ -553,8 +557,8 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
       fs.mkdirSync(keep, { recursive: true });
       let dst = path.join(keep, path.basename(item.path)), n = 1;
       while (fs.existsSync(dst)) dst = path.join(keep, `${path.basename(item.path, path.extname(item.path))} (${n++})${path.extname(item.path)}`);
+      jr.where = 'folder'; jr.backup = dst; saveJournal(); // recorded before the move: recovery never has to guess
       await moveFile(item.path, dst); rec.where = 'folder'; rec.backup = dst;
-      jr.where = 'folder'; jr.backup = dst; saveJournal();
       note = 'No Recycle Bin here: the original was moved to the "FrameForge originals" folder.';
     } catch (e) {
       if (madeKeep) { try { fs.rmdirSync(path.join(path.dirname(item.path), 'FrameForge originals')); } catch {} }
@@ -565,18 +569,26 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
     }
   }
   fault('after-trash');
+  if (lst(finalOut) && !(finalOut.toLowerCase() === item.path.toLowerCase() && !fs.existsSync(item.path))) {
+    const free = freeName(finalOut); if (free) { log('destination taken meanwhile, saving as ' + free); finalOut = free; rec.placed = free; jr.final = free; saveJournal(); }
+  }
   try {
+    if (/^fail-place/.test(process.env.FRAMEFORGE_FAULT || '')) throw Object.assign(new Error('test: busy'), { code: 'EBUSY' }); // tests only
     await moveFile(tmpOut, finalOut);
   } catch (e) {
     // Original was already moved out of the way; try to restore it before reporting the error.
     let restoredOrig = false;
     try {
+      if (process.env.FRAMEFORGE_FAULT === 'fail-place-norestore') throw new Error('test'); // tests only
       const back = rec.where === 'folder' ? (fs.existsSync(rec.backup) ? { data: rec.backup } : null) : recycleFind(rec.original, rec.at);
       if (back) { await moveFile(back.data, rec.original); if (back.info) { try { fs.unlinkSync(back.info); } catch {} } restoredOrig = true; }
     } catch {}
     if (!restoredOrig) {
-      if (replaceBatchReset) { undoLog = { started: Date.now(), entries: [] }; replaceBatchReset = false; }
-      undoLog.entries.push(rec); saveUndo();
+      // the original is only in the Recycle Bin or the originals folder now, and the checked result may be the only
+      // working copy: keep both the result and the record, so the next start finishes putting the result in place
+      log('result kept for the next start: ' + tmpOut + ' (' + e.message + ')');
+      const err = new Error(`The result could not be put in place (${e.code || e.message}); it is kept as ${path.basename(tmpOut)} and FrameForge finishes this at next start. The original is in the ${rec.where === 'folder' ? '"FrameForge originals" folder' : 'Recycle Bin'}.`);
+      err.keepResult = true; throw err;
     }
     settle();
     throw e;
@@ -878,7 +890,7 @@ async function runJob(job, lane) {
             const res = await replaceOriginal(item, s, plan, tmpOut, finalOut, size, job);
             if (res.kept) { kept = res.kept; placed = item.path; } else placed = res.out;
             if (res.note) placeNote = res.note;
-          } else await moveFile(tmpOut, finalOut);
+          } else { if (lst(finalOut)) { const free = freeName(finalOut); if (free) placed = free; } await moveFile(tmpOut, placed); }
         } finally { placing--; }
         try { const pst = fs.statSync(placed); produced.set(placed.toLowerCase(), { size: pst.size, mtime: pst.mtimeMs }); } catch {}
         log(`#${job.id} done with "${attempt.label}" in ${seconds.toFixed(1)}s -> ${placed}${kept ? ' (original kept: ' + kept + ')' : ''}${quality ? ' ' + JSON.stringify(quality) : ''}`);
@@ -895,7 +907,7 @@ async function runJob(job, lane) {
     if (cancelled || job.cancel) return send('job', { id: job.id, state: 'cancelled' });
     send('job', { id: job.id, state: 'error', msg: lastErr.split(/\r?\n/).filter(Boolean).slice(-3).join('\n') || 'Conversion failed' });
   } catch (e) {
-    try { fs.unlinkSync(tmpOut); } catch {}
+    if (!e.keepResult) { try { fs.unlinkSync(tmpOut); } catch {} }
     log(`#${job.id} error: ${e.message}`);
     send('job', { id: job.id, state: 'error', msg: e.message });
   } finally { reserved.delete(finalOut.toLowerCase()); tmpOutputs.delete(tmpOut); saveJournal(); }
@@ -1029,7 +1041,7 @@ function previewFor(item, s) {
 function wireIpc() {
   // Only this app's own window may call in, and arguments must have the expected shape.
   const handle = (ch, fn) => ipcMain.handle(ch, (e, ...a) => {
-    if (!win || win.isDestroyed() || e.sender !== win.webContents) throw new Error('blocked');
+    if (!win || win.isDestroyed() || e.sender !== win.webContents || e.senderFrame !== win.webContents.mainFrame) throw new Error('blocked');
     return fn(e, ...a);
   });
   const str = (x) => typeof x === 'string' && x.length > 0 && x.length < 32768;
@@ -1181,6 +1193,7 @@ else {
     // a result whose original was already moved away may be the only copy: leave it for recovery at next start
     const inPlace = new Set(journal.replace.map((r) => r.tmp));
     for (const f of tmpOutputs.keys()) { if (inPlace.has(f)) { log('left for recovery: ' + f); continue; } try { fs.unlinkSync(f); log('removed unfinished ' + f); } catch {} }
+    if (placing) log('closing while an overwrite step is still running; it is finished or rolled back at next start');
     try { fs.rmSync(tempDir(), { recursive: true, force: true }); } catch {}
     app.quit();
   });
