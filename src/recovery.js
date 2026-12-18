@@ -9,7 +9,7 @@ const LOCKED = ['EPERM', 'EBUSY', 'EACCES'];
 function writeAtomic(file, text) {
   const t = file + '.tmp';
   for (let i = 0; ; i++) {
-    try { const fd = fs.openSync(t, 'w'); try { fs.writeSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); } fs.renameSync(t, file); return; }
+    try { const fd = fs.openSync(t, 'w'); try { fs.writeFileSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); } fs.renameSync(t, file); return; }
     catch (e) { if (!LOCKED.includes(e.code) || i >= 10) { try { fs.unlinkSync(t); } catch {} throw e; } pauseMs(Math.min(500, 50 * (i + 1))); }
   }
 }

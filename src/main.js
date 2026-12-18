@@ -620,7 +620,7 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
   if (replaceBatchReset) { undoLog = { started: Date.now(), entries: [] }; replaceBatchReset = false; }
   undoLog.entries.push(rec);
   // the record stays until Undo is safely saved: if it is not, the next start records Undo again from it
-  if (saveUndo()) settle(); else note = (note ? note + ' ' : '') + 'Undo could not be saved yet; FrameForge records it again at next start.';
+  if (saveUndo()) settle(); else jr.undoPending = true, note = (note ? note + ' ' : '') + 'Undo could not be saved yet; FrameForge records it again at next start.';
   return { out: finalOut, note };
 }
 
@@ -631,7 +631,10 @@ function saveUndo() {
   try {
     fs.mkdirSync(userDir(), { recursive: true });
     if (FAULT === 'undo-locked') throw new Error('test: locked'); // tests only
-    writeAtomic(undoFile(), JSON.stringify(undoLog)); send('undo', undoLog.entries.length); return true;
+    writeAtomic(undoFile(), JSON.stringify(undoLog)); send('undo', undoLog.entries.length);
+    // overwrites that were only waiting for Undo to be saved are complete now
+    if (journal.replace.some((r) => r.undoPending)) { journal.replace = journal.replace.filter((r) => !r.undoPending); saveJournal(); }
+    return true;
   } catch (e) { log('undo save failed: ' + e.message); send('undo', undoLog.entries.length); return false; }
 }
 function loadUndo() { try { const j = JSON.parse(fs.readFileSync(undoFile(), 'utf8')); if (Array.isArray(j.entries)) undoLog = j; } catch {} }
