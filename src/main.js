@@ -256,9 +256,10 @@ let leftoverTmp = []; // partial files on a drive that was missing at start-up
 function saveJournal() {
   journal.tmp = [...tmpOutputs].map(([f, since]) => ({ path: f, since })).concat(leftoverTmp);
   try {
-    if (!journal.tmp.length && !journal.replace.length) { fs.rmSync(journalFile(), { force: true }); return; }
-    writeAtomic(journalFile(), JSON.stringify(journal));
-  } catch (e) { log('journal save failed: ' + e.message); }
+    if (!journal.tmp.length && !journal.replace.length) { fs.rmSync(journalFile(), { force: true }); return true; }
+    if (FAULT === 'journal-locked' && journal.replace.length) throw new Error('test: locked'); // tests only
+    writeAtomic(journalFile(), JSON.stringify(journal)); return true;
+  } catch (e) { log('journal save failed: ' + e.message); return false; }
 }
 // test-only fault injection: ignored in the packaged app unless it runs a self-test
 const FAULT = (!app.isPackaged || process.env.FRAMEFORGE_SELFTEST) ? (process.env.FRAMEFORGE_FAULT || '') : '';
@@ -564,8 +565,11 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
   let note = null; const rec = { original: item.path, placed: finalOut, size, at: Date.now(), where: 'bin' };
   const ost = lst(item.path);
   const jr = { original: item.path, tmp: tmpOut, tmpSince: tmpOutputs.get(tmpOut) || 0, final: finalOut, size, at: rec.at, where: 'bin', origSize: ost ? ost.size : -1, origMtime: ost ? ost.mtimeMs : 0 };
-  journal.replace.push(jr); saveJournal();
   const settle = () => { const i = journal.replace.indexOf(jr); if (i >= 0) journal.replace.splice(i, 1); saveJournal(); };
+  // nothing is moved unless the record of this overwrite is safely on disk
+  const unrecorded = () => { settle(); const used = placeNoReplace(tmpOut, outputPath(item, Object.assign({}, s, { outMode: 'same' }), plan.ext), log);
+    return { out: used, note: 'The original was left in place because FrameForge could not save its record of the overwrite (is the data folder locked or full?); the result was saved next to it.' }; };
+  journal.replace.push(jr); if (!saveJournal()) return unrecorded();
   const fault = (at) => { if (FAULT === at) process.kill(process.pid, 'SIGKILL'); }; // tests only: simulate a hard crash here
   fault('before-trash');
   try { if (process.env.FRAMEFORGE_NO_TRASH) throw new Error('test'); await shell.trashItem(item.path); }
@@ -576,7 +580,7 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
       fs.mkdirSync(keep, { recursive: true });
       let dst = path.join(keep, path.basename(item.path)), n = 1;
       while (fs.existsSync(dst)) dst = path.join(keep, `${path.basename(item.path, path.extname(item.path))} (${n++})${path.extname(item.path)}`);
-      jr.where = 'folder'; jr.backup = dst; saveJournal(); // recorded before the move: recovery never has to guess
+      jr.where = 'folder'; jr.backup = dst; if (!saveJournal()) { if (madeKeep) { try { fs.rmdirSync(keep); } catch {} } return unrecorded(); } // recorded before the move: recovery never has to guess
       await moveFile(item.path, dst); rec.where = 'folder'; rec.backup = dst;
       note = 'No Recycle Bin here: the original was moved to the "FrameForge originals" folder.';
     } catch (e) {
@@ -614,8 +618,9 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
   }
   fault('after-place');
   if (replaceBatchReset) { undoLog = { started: Date.now(), entries: [] }; replaceBatchReset = false; }
-  undoLog.entries.push(rec); saveUndo();
-  settle();
+  undoLog.entries.push(rec);
+  // the record stays until Undo is safely saved: if it is not, the next start records Undo again from it
+  if (saveUndo()) settle(); else note = (note ? note + ' ' : '') + 'Undo could not be saved yet; FrameForge records it again at next start.';
   return { out: finalOut, note };
 }
 
@@ -625,9 +630,9 @@ const undoFile = () => path.join(userDir(), 'last-replace.json');
 function saveUndo() {
   try {
     fs.mkdirSync(userDir(), { recursive: true });
-    writeAtomic(undoFile(), JSON.stringify(undoLog));
-  } catch (e) { log('undo save failed: ' + e.message); }
-  send('undo', undoLog.entries.length);
+    if (FAULT === 'undo-locked') throw new Error('test: locked'); // tests only
+    writeAtomic(undoFile(), JSON.stringify(undoLog)); send('undo', undoLog.entries.length); return true;
+  } catch (e) { log('undo save failed: ' + e.message); send('undo', undoLog.entries.length); return false; }
 }
 function loadUndo() { try { const j = JSON.parse(fs.readFileSync(undoFile(), 'utf8')); if (Array.isArray(j.entries)) undoLog = j; } catch {} }
 const { recycleFind } = require('./recycle');

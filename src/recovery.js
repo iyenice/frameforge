@@ -9,7 +9,7 @@ const LOCKED = ['EPERM', 'EBUSY', 'EACCES'];
 function writeAtomic(file, text) {
   const t = file + '.tmp';
   for (let i = 0; ; i++) {
-    try { fs.writeFileSync(t, text); fs.renameSync(t, file); return; }
+    try { const fd = fs.openSync(t, 'w'); try { fs.writeSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); } fs.renameSync(t, file); return; }
     catch (e) { if (!LOCKED.includes(e.code) || i >= 10) { try { fs.unlinkSync(t); } catch {} throw e; } pauseMs(Math.min(500, 50 * (i + 1))); }
   }
 }
@@ -56,7 +56,7 @@ function placeNoReplace(src, dst, log, opts) {
   throw new Error('no free name for ' + dst);
 }
 function undoHas(undo, r, placed) { return undo.entries.some((e) => e.at === r.at && sameFile(e.placed, placed)); }
-function addUndo(ctx, r, placed, where, backup) { if (!undoHas(ctx.undo, r, placed)) ctx.undo.entries.push({ original: r.original, placed, size: r.size, at: r.at, where, ...(backup ? { backup } : {}) }); ctx.saveUndo(); }
+function addUndo(ctx, r, placed, where, backup) { if (!undoHas(ctx.undo, r, placed)) ctx.undo.entries.push({ original: r.original, placed, size: r.size, at: r.at, where, ...(backup ? { backup } : {}) }); return ctx.saveUndo() !== false; }
 // one interrupted overwrite; returns 'done', 'nothing' (original was never moved) or 'open' (try again later)
 function settleReplace(r, ctx) {
   const { log, recycleFind } = ctx;
@@ -83,12 +83,13 @@ function settleReplace(r, ctx) {
     log('recovery: overwrite of ' + r.original + ' had not started; original kept'); return 'nothing';
   }
   // 2a. crash between linking the result to its name and removing the temp name: both are the same file
-  if (tmpOurs) { const a = lst(r.tmp), b = lst(r.final); if (a && b && b.isFile() && a.ino && a.ino === b.ino && a.dev === b.dev) { fs.unlinkSync(r.tmp); addUndo(ctx, r, r.final, where, backup); log('recovery: overwrite of ' + r.original + ' was complete; temp name removed'); return 'done'; } }
+  if (tmpOurs) { const a = lst(r.tmp), b = lst(r.final); if (a && b && b.isFile() && a.ino && a.ino === b.ino && a.dev === b.dev) { fs.unlinkSync(r.tmp); if (!addUndo(ctx, r, r.final, where, backup)) { log('recovery: Undo could not be saved yet; will retry'); return 'open'; } log('recovery: overwrite of ' + r.original + ' was complete; temp name removed'); return 'done'; } }
   // 2. the result is already in place: only Undo may be missing
-  if (sizeOf(r.final) === r.size && !tmpOurs) { addUndo(ctx, r, r.final, where, backup); log('recovery: overwrite of ' + r.original + ' was complete; Undo recorded'); return 'done'; }
+  if (sizeOf(r.final) === r.size && !tmpOurs) { if (!addUndo(ctx, r, r.final, where, backup)) { log('recovery: Undo could not be saved yet; will retry'); return 'open'; } log('recovery: overwrite of ' + r.original + ' was complete; Undo recorded'); return 'done'; }
   // 3. the checked result still waits in its temp file: put it in place (or beside a file that appeared there)
   if (tmpOurs) {
-    const dest = placeNoReplace(r.tmp, r.final, log); addUndo(ctx, r, dest, where, backup);
+    const dest = placeNoReplace(r.tmp, r.final, log); r.final = dest; r.where = where; if (backup) r.backup = backup;
+    if (!addUndo(ctx, r, dest, where, backup)) { log('recovery: result placed, Undo could not be saved yet; will retry'); return 'open'; }
     log('recovery: finished interrupted overwrite of ' + r.original + ' -> ' + dest); return 'done';
   }
   // 4. no result anywhere: bring the original back

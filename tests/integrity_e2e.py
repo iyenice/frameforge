@@ -273,4 +273,18 @@ check('the check process was ended', pid is not None and not alive)
 check('original untouched, nothing placed, no partial file', sha(f) == h0 and not os.path.exists(D + '/media/clip.mp4') and not leftovers(D + '/media'), glob.glob(D + '/media/*'))
 check('the row says the original was kept because it was stopped', it and 'stopped' in str(it[0].get('kept') or it[0].get('state')), it and (it[0].get('state'), it[0].get('kept')))
 
+print('18. the data folder is locked (Dropbox) during an overwrite')
+D, (f,) = setup('journal-locked', [(S + '/h264_1080.mp4', 'clip.mov')]); h0 = sha(f)
+rc, res = app('journal-locked', [{"set": OVER, "add": [f]}, {"start": True, "name": "run"}], env={'FRAMEFORGE_FAULT': 'journal-locked'})
+it = items(res, 'run')
+check('record cannot be saved: original left in place, result saved next to it', sha(f) == h0 and os.path.isfile(D + '/media/clip.mp4') and decodes(D + '/media/clip.mp4') and not leftovers(D + '/media'), (glob.glob(D + '/media/*'), it and it[0].get('placeNote')))
+D, (f,) = setup('undo-locked', [(S + '/h264_1080.mp4', 'clip.mov')]); h0 = sha(f)
+rc, res = app('undo-locked', [{"set": OVER, "add": [f]}, {"start": True, "name": "run"}], env={'FRAMEFORGE_FAULT': 'undo-locked'})
+j = json.load(open(D + '/ud/in-progress.json')) if os.path.exists(D + '/ud/in-progress.json') else {}
+check('Undo cannot be saved: result in place, record kept for the next start', os.path.isfile(D + '/media/clip.mp4') and len(j.get('replace', [])) == 1, j)
+rc, res = app('undo-locked', [{"js": "0", "name": "next"}])
+check('next start records Undo and clears the record', undo_entries(D) == 1 and not os.path.exists(D + '/ud/in-progress.json'))
+rc, res = app('undo-locked', [{"js": "document.querySelector('#undoBtn').click(); 0", "waitJs": "document.querySelector('#summary').textContent.startsWith('Undo')", "name": "undo"}])
+check('... and Undo brings the original back byte for byte', os.path.isfile(f) and sha(f) == h0)
+
 print(f'{ok} passed, {bad} failed'); sys.exit(1 if bad else 0)

@@ -240,4 +240,12 @@ t('a file locked for good: the save fails after retrying and the previous file s
   try { assert.throws(() => R.writeAtomic(f, 'new')); } finally { fs.renameSync = real; }
   assert.strictEqual(fs.readFileSync(f, 'utf8'), 'old'); assert(!fs.existsSync(f + '.tmp'));
 });
+t('Undo cannot be saved during recovery: the record is kept and the next start records Undo once', () => {
+  const w = world(); const o = path.join(w.media, 'a.mov'); const tmp = w.file('~ff-1-1.mp4', RESULT); fs.writeFileSync(path.join(w.bin, 'a.mov'), ORIG);
+  w.rec({ tmp: [], replace: [{ original: o, tmp, tmpSince: since(), final: path.join(w.media, 'a.mp4'), size: RESULT.length, at: Date.now(), where: 'bin' }] });
+  const r1 = w.run({ saveUndo: () => false });
+  assert.deepStrictEqual(r1.open, ['a.mov']); assert.strictEqual(w.left().replace.length, 1); assert(fs.existsSync(path.join(w.media, 'a.mp4')));
+  w.undo.entries.length = 0; const r2 = w.run();
+  assert.deepStrictEqual(r2.done, ['a.mov']); assert.strictEqual(w.undo.entries.length, 1); assert.strictEqual(w.left(), null);
+});
 console.log(`${pass} passed, ${fail} failed`); fs.rmSync(ROOT, { recursive: true, force: true }); process.exit(fail ? 1 : 0);
