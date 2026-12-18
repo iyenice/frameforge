@@ -567,7 +567,7 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
   const jr = { original: item.path, tmp: tmpOut, tmpSince: tmpOutputs.get(tmpOut) || 0, final: finalOut, size, at: rec.at, where: 'bin', origSize: ost ? ost.size : -1, origMtime: ost ? ost.mtimeMs : 0 };
   const settle = () => { const i = journal.replace.indexOf(jr); if (i >= 0) journal.replace.splice(i, 1); saveJournal(); };
   // nothing is moved unless the record of this overwrite is safely on disk
-  const unrecorded = () => { settle(); const used = placeNoReplace(tmpOut, outputPath(item, Object.assign({}, s, { outMode: 'same' }), plan.ext), log);
+  const unrecorded = () => { settle(); const used = placeNoReplace(tmpOut, finalOut.toLowerCase() !== item.path.toLowerCase() ? finalOut : outputPath(item, Object.assign({}, s, { outMode: 'same' }), plan.ext), log);
     return { out: used, note: 'The original was left in place because FrameForge could not save its record of the overwrite (is the data folder locked or full?); the result was saved next to it.' }; };
   journal.replace.push(jr); if (!saveJournal()) return unrecorded();
   const fault = (at) => { if (FAULT === at) process.kill(process.pid, 'SIGKILL'); }; // tests only: simulate a hard crash here
