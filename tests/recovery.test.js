@@ -226,4 +226,18 @@ t('restoring an original never replaces a file now at its name (exact placement 
   const w = world(); const src = w.file('orig-copy.mov', ORIG); const dst = w.file('a.mov', 'new file');
   assert.throws(() => R.placeNoReplace(src, dst, null, { exact: true })); assert.strictEqual(fs.readFileSync(dst, 'utf8'), 'new file'); assert(fs.existsSync(src));
 });
+console.log('saves while a sync tool holds the file');
+t('settings, Undo and record saves retry while the file is briefly locked (Dropbox), then succeed', () => {
+  const w = world(); const f = path.join(w.data, 'last-replace.json'); fs.writeFileSync(f, 'old');
+  const real = fs.renameSync; let n = 0;
+  fs.renameSync = (a, b) => { if (b === f && n++ < 4) throw Object.assign(new Error('locked'), { code: 'EPERM' }); return real(a, b); };
+  try { R.writeAtomic(f, 'new'); } finally { fs.renameSync = real; }
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), 'new'); assert(!fs.existsSync(f + '.tmp')); assert.strictEqual(n, 5);
+});
+t('a file locked for good: the save fails after retrying and the previous file stays intact', () => {
+  const w = world(); const f = path.join(w.data, 'settings.json'); fs.writeFileSync(f, 'old');
+  const real = fs.renameSync; fs.renameSync = () => { throw Object.assign(new Error('locked'), { code: 'EPERM' }); };
+  try { assert.throws(() => R.writeAtomic(f, 'new')); } finally { fs.renameSync = real; }
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), 'old'); assert(!fs.existsSync(f + '.tmp'));
+});
 console.log(`${pass} passed, ${fail} failed`); fs.rmSync(ROOT, { recursive: true, force: true }); process.exit(fail ? 1 : 0);

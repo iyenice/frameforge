@@ -1,7 +1,18 @@
 'use strict';
 // Crash recovery for overwrites (see main.js, "crash safety"). Pure file work, so it can be tested directly.
 const fs = require('fs'), path = require('path');
-function writeAtomic(file, text) { const t = file + '.tmp'; fs.writeFileSync(t, text); fs.renameSync(t, file); }
+// Write a small file in one step: write a temp copy, then rename it over the old one. Sync tools (Dropbox,
+// OneDrive) and scanners can hold the file for a moment, so a locked write or rename is retried for up to about
+// 3 seconds before it gives up; the previous file stays intact meanwhile.
+const pauseMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const LOCKED = ['EPERM', 'EBUSY', 'EACCES'];
+function writeAtomic(file, text) {
+  const t = file + '.tmp';
+  for (let i = 0; ; i++) {
+    try { fs.writeFileSync(t, text); fs.renameSync(t, file); return; }
+    catch (e) { if (!LOCKED.includes(e.code) || i >= 10) { try { fs.unlinkSync(t); } catch {} throw e; } pauseMs(Math.min(500, 50 * (i + 1))); }
+  }
+}
 const TMP_NAME = /^~ff-\d+-[\w-]+\.\w+$/;
 const lst = (f) => { try { return fs.lstatSync(f); } catch { return null; } };
 const isFileAt = (f) => { const st = lst(f); return !!st && st.isFile(); };

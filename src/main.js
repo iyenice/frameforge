@@ -7,6 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { spawn, execFile } = require('child_process');
+const { lst, ownTemp, writeAtomic, placeNoReplace, recoverInterrupted: recoverJournal } = require('./recovery');
 const B = require('./builder');
 const { parseProbe, FRAME_SIDE_ARGS, needsFrameSide, applyFrameSide } = require('./probe');
 const U = require('./updater');
@@ -102,8 +103,7 @@ function loadSettings() {
 function saveSettings() {
   try {
     fs.mkdirSync(userDir(), { recursive: true });
-    const tmp = settingsFile() + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(settings, null, 1)); fs.renameSync(tmp, settingsFile());
+    writeAtomic(settingsFile(), JSON.stringify(settings, null, 1));
   } catch (e) { log('settings save failed: ' + e.message); }
 }
 
@@ -260,7 +260,6 @@ function saveJournal() {
     writeAtomic(journalFile(), JSON.stringify(journal));
   } catch (e) { log('journal save failed: ' + e.message); }
 }
-const { lst, ownTemp, writeAtomic, placeNoReplace, recoverInterrupted: recoverJournal } = require('./recovery');
 // test-only fault injection: ignored in the packaged app unless it runs a self-test
 const FAULT = (!app.isPackaged || process.env.FRAMEFORGE_SELFTEST) ? (process.env.FRAMEFORGE_FAULT || '') : '';
 function recoverInterrupted() {
@@ -626,8 +625,7 @@ const undoFile = () => path.join(userDir(), 'last-replace.json');
 function saveUndo() {
   try {
     fs.mkdirSync(userDir(), { recursive: true });
-    const tmp = undoFile() + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(undoLog)); fs.renameSync(tmp, undoFile());
+    writeAtomic(undoFile(), JSON.stringify(undoLog));
   } catch (e) { log('undo save failed: ' + e.message); }
   send('undo', undoLog.entries.length);
 }
