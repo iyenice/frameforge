@@ -1087,7 +1087,9 @@ function wireIpc() {
         ffMissing = !bothOk;
         send('ff-version', { line: ffVersionLine.replace(/ Copyright.*/, ''), ok: bothOk, missing: ffMissing, path: FFMPEG });
         if (ffMissing) {
-          if (settings && settings.current.ffAutoUpdate === true && (isWin || process.env.FRAMEFORGE_FF_URL) && !process.env.FRAMEFORGE_SELFTEST && !failedAutoVersions.has('__missing__')) {
+          // ffmpeg is not shipped with FrameForge: on first start it is installed automatically from Gyan's releases
+          // (updates to a newer version still follow the "automatic updates" setting)
+          if ((isWin || process.env.FRAMEFORGE_FF_URL) && (!process.env.FRAMEFORGE_SELFTEST || process.env.FRAMEFORGE_FF_URL) && !failedAutoVersions.has('__missing__')) {
             log('ffmpeg/ffprobe missing at startup; starting automatic in-app download');
             runFfmpegUpgrade(null, true, { install: true });
           }
