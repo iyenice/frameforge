@@ -18,7 +18,7 @@ Built on FFmpeg, with NVIDIA (NVENC/CUDA) and Intel (Quick Sync) hardware encodi
 - **Skips files that do not shrink,** and never converts its own output a second time with the same codec.
 - **Overwrite originals safely.** Results are verified, originals go to the Recycle Bin (or a `FrameForge originals` folder on drives without one), and **Undo overwrite** brings them back.
 - **Watch folder,** trim, target file size, fixed bitrate, 10-bit and HDR transfer kept for HEVC/AV1, deinterlacing, phone metadata (location, camera, dates) kept.
-- **In-app ffmpeg download & upgrade.** By default FrameForge installs the **full** build (every encoder and filter, ~260 MB) from the `GyanD/codexffmpeg` GitHub releases; the smaller essentials build (`gyan.dev`, GitHub fallback) can be chosen under "ffmpeg build". It checks for newer releases and lets you download or upgrade in one click right inside the app — with **mandatory SHA-256 checksum verification**, staged `-version` self-testing, atomic rollback on error, and hot-reload without restarting. Automatic background updates are opt-in (off by default, under Advanced → *Command and ffmpeg*). You can also drop your own `ffmpeg` build into the `ffmpeg` folder and FrameForge adapts.
+- **In-app ffmpeg download & upgrade.** ffmpeg is not shipped in the release zip: on the first start FrameForge downloads and installs it automatically. By default it installs the **full** build (every encoder and filter, ~260 MB) from the `GyanD/codexffmpeg` GitHub releases; the smaller essentials build (`gyan.dev`, GitHub fallback) can be chosen under "ffmpeg build". It checks for newer releases and lets you download or upgrade in one click right inside the app — with **mandatory SHA-256 checksum verification**, staged `-version` self-testing, atomic rollback on error, and hot-reload without restarting. Automatic background updates are opt-in (off by default, under Advanced → *Command and ffmpeg*). You can also drop your own `ffmpeg` build into the `ffmpeg` folder and FrameForge adapts.
 
 ![Advanced mode](docs/advanced.png)
 
@@ -54,7 +54,7 @@ FrameForge is a plain Electron app with no bundler:
 
 1. Unzip `electron-v45.x-win32-x64.zip`, rename `electron.exe` to `FrameForge.exe`, remove `resources/default_app.asar`.
 2. Copy `src/` and `package.json` to `resources/app/`.
-3. Put a Windows `ffmpeg.exe` and `ffprobe.exe` in a top-level `ffmpeg/` folder.
+3. Leave the `ffmpeg/` folder without `ffmpeg.exe`: FrameForge installs it on first start (for local testing you can put a Windows `ffmpeg.exe` and `ffprobe.exe` there).
 4. `node setres.mjs FrameForge.exe build-icon.ico 1.0.0` sets the icon and version.
 
 ## Layout
@@ -70,4 +70,4 @@ FrameForge is a plain Electron app with no bundler:
 
 Version 1.0.0. Developed and tested on one Windows laptop (NVIDIA + Intel) and in CI-style Linux runs with CPU encoders. AMD support is untested.
 
-FFmpeg is not included in this repository. Builds that bundle FFmpeg must follow FFmpeg's licence (GPL for the common Windows builds).
+FFmpeg is not included in this repository or in the release zip. FrameForge downloads it on first start from the Gyan.dev builds (`GyanD/codexffmpeg` on GitHub), which are distributed by their author under FFmpeg's licence (GPL v3).
