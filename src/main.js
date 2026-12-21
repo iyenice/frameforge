@@ -7,7 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { spawn, execFile } = require('child_process');
-const { lst, ownTemp, writeAtomic, placeNoReplace, recoverInterrupted: recoverJournal } = require('./recovery');
+const { lst, writeAtomic, placeNoReplace, recoverInterrupted: recoverJournal } = require('./recovery');
 const B = require('./builder');
 const { parseProbe, FRAME_SIDE_ARGS, needsFrameSide, applyFrameSide } = require('./probe');
 const U = require('./updater');
@@ -175,9 +175,26 @@ async function detectHardware(force) {
 }
 
 // ---------- probing ----------
+// Plain-language reasons for the ffmpeg errors people actually meet; the raw text stays in the log and on hover.
+function friendlyError(raw, ctx) {
+  const t = String(raw || '');
+  const where = ctx && ctx.out ? path.dirname(ctx.out) : '';
+  if (/No space left on device|ENOSPC|disk full/i.test(t)) return 'The disk is full' + (where ? ' (' + where + ')' : '') + '. Free some space and try again.';
+  if (ctx && ctx.input && /Error opening input|No such file or directory/i.test(t) && !fs.existsSync(ctx.input)) return 'The file is no longer there: it was moved, renamed or deleted after it was added.';
+  if (/Permission denied|EACCES|EPERM|Read-only file system|EROFS/i.test(t)) return 'FrameForge may not write' + (where ? ' to ' + where : ' there') + ' (read-only folder or no permission). Choose another "Save to" folder.';
+  if (/Invalid data found when processing input|moov atom not found|could not find codec parameters/i.test(t)) return 'The file is damaged or not a complete video, so it cannot be converted.';
+  if (/Error while opening encoder|OpenEncodeSession|No capable devices|Cannot load nvcuda|Device creation failed|MFX|unsupported device/i.test(t)) return 'None of the encoders could convert this file (the graphics card refused and the fallback failed too). Details are in the log.';
+  if (/Conversion failed|ffmpeg wrote no output/i.test(t)) return 'ffmpeg stopped without making a result. Details are in the log.';
+  return null;
+}
 async function probeFile(file) {
   const r = await run(FFPROBE, ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file], 60000);
-  if (!r.ok) return { error: 'ffmpeg cannot read this file (' + ((r.stderr.trim().split(/\r?\n/).pop() || '').split(': ').pop() || 'unknown format').slice(0, 120) + ')' };
+  if (!r.ok) {
+    let size = -1; try { size = fs.statSync(file).size; } catch {}
+    if (size === 0) return { error: 'This file is empty (0 bytes).' };
+    const why = ((r.stderr.trim().split(/\r?\n/).pop() || '').split(': ').pop() || 'unknown format').slice(0, 120);
+    return { error: /Invalid data found/i.test(why) ? 'Not a video or audio file FrameForge can read.' : 'ffmpeg cannot read this file (' + why + ')' };
+  }
   let j; try { j = JSON.parse(r.stdout); } catch { return { error: 'Cannot read this file' }; }
   const p = parseProbe(j);
   if (needsFrameSide(p)) { const f = await run(FFPROBE, [...FRAME_SIDE_ARGS, file], 30000); if (f.ok) { try { applyFrameSide(p, JSON.parse(f.stdout)); } catch {} } }
@@ -207,14 +224,19 @@ let nextId = 1;
 async function addPaths(paths) {
   const files = expand(paths || []);
   const items = new Array(files.length);
-  let i = 0;
-  await Promise.all(Array.from({ length: Math.min(4, files.length) }, async () => {
+  let i = 0, done = 0, last = 0;
+  // several files are read at once (ffprobe mostly waits on the disk); progress is shown for big batches
+  const workers = Math.min(files.length, Math.max(4, Math.min(12, Math.floor(require('os').cpus().length / 2))));
+  await Promise.all(Array.from({ length: workers }, async () => {
     while (i < files.length) {
       const k = i++; const f = files[k];
       const pr = await probeFile(f);
       items[k] = { id: nextId++, path: f, name: path.basename(f), dir: path.dirname(f), probe: pr.error ? null : pr, error: pr.error || null };
+      done++;
+      if (files.length >= 20 && Date.now() - last > 250) { last = Date.now(); send('adding', { done, total: files.length }); }
     }
   }));
+  if (files.length >= 20) send('adding', { done, total: files.length, end: true });
   return items;
 }
 
@@ -931,11 +953,12 @@ async function runJob(job, lane) {
     }
     try { fs.unlinkSync(tmpOut); } catch {}
     if (cancelled || job.cancel) return send('job', { id: job.id, state: 'cancelled' });
-    send('job', { id: job.id, state: 'error', msg: lastErr.split(/\r?\n/).filter(Boolean).slice(-3).join('\n') || 'Conversion failed' });
+    const rawErr = lastErr.split(/\r?\n/).filter(Boolean).slice(-3).join('\n') || 'Conversion failed';
+    send('job', { id: job.id, state: 'error', msg: friendlyError(rawErr, { input: item.path, out: finalOut }) || rawErr, detail: rawErr });
   } catch (e) {
     if (!e.keepResult) { try { fs.unlinkSync(tmpOut); } catch {} }
     log(`#${job.id} error: ${e.message}`);
-    send('job', { id: job.id, state: 'error', msg: e.message });
+    send('job', { id: job.id, state: 'error', msg: friendlyError(e.message, { input: item.path, out: finalOut }) || e.message, detail: e.message });
   } finally { reserved.delete(finalOut.toLowerCase()); tmpOutputs.delete(tmpOut); saveJournal(); }
 }
 
@@ -1189,6 +1212,8 @@ function createWindow() {
     if (c === 0) e.preventDefault(); else cancelAll();
   });
   win.webContents.on('will-navigate', (e) => e.preventDefault());
+  // the window never needs camera, microphone, notifications, location and the like: refuse every such request
+  win.webContents.session.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 }
 

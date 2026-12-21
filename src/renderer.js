@@ -121,7 +121,7 @@ function renderChips() {
   for (const [hw, name] of [['nvenc', 'NVIDIA'], ['qsv', 'Intel'], ['amf', 'AMD']]) {
     const ok = ['h264', 'hevc', 'av1'].filter((k) => c[hw] && c[hw][k]);
     if (!ok.length && hw === 'amf') continue;
-    const chip = el('span', 'chip' + (ok.length ? ' on' : ''), name + (ok.length ? ': ' + ok.map((k) => CODEC[k]).join(' · ') : ': not available'));
+    const chip = el('button', 'chip' + (ok.length ? ' on' : ''), name + (ok.length ? ': ' + ok.map((k) => CODEC[k]).join(' · ') : ': not available'));
     const why = ['h264', 'hevc', 'av1'].filter((k) => !ok.includes(k)).map((k) => (c.reasons || {})[hw + ':' + k] ? `${CODEC[k]}: ${c.reasons[hw + ':' + k]}` : '').filter(Boolean);
     chip.title = [(c.gpus || []).join(', '), ...why, 'Click to test again'].filter(Boolean).join('\n');
     box.append(chip);
@@ -141,17 +141,17 @@ function renderChips() {
     chip.dataset.upd = 'busy';
     box.append(chip);
   } else if (S.ffChecked && !S.ffmpeg) {
-    const u = el('span', 'chip wait upd', 'Download ffmpeg');
+    const u = el('button', 'chip wait upd', 'Download ffmpeg');
     u.title = 'ffmpeg is missing. Click to download and install the latest ffmpeg release automatically.';
     u.dataset.upd = 'upgrade';
     box.append(u);
   } else if (S.ffUpdate && S.ffUpdate.newer) {
-    const u = el('span', 'chip wait upd', S.ffUpdate.switchToFull ? `Get full ffmpeg ${S.ffUpdate.latest}` : `Update to ffmpeg ${S.ffUpdate.latest}`);
+    const u = el('button', 'chip wait upd', S.ffUpdate.switchToFull ? `Get full ffmpeg ${S.ffUpdate.latest}` : `Update to ffmpeg ${S.ffUpdate.latest}`);
     u.title = S.ffUpdate.switchToFull ? `You have the smaller "essentials" build. Click to download and install the full build of ffmpeg ${S.ffUpdate.latest} (about 260 MB), which has every encoder.` : `You have ${S.ffUpdate.current}. Click to download and install ffmpeg ${S.ffUpdate.latest} automatically.`;
     u.dataset.upd = 'upgrade';
     box.append(u);
   }
-  box.append(el('span', 'chip on', 'CPU' + (sw.length ? ': ' + sw.join(' · ') : '')));
+  box.append(el('button', 'chip on', 'CPU' + (sw.length ? ': ' + sw.join(' · ') : '')));
 }
 
 // ---------- queue list ----------
@@ -204,7 +204,7 @@ function renderList() {
     if (it.probe) nm.append(el('div', 'info', describe(it.probe)));
     const src = el('div', 'src', it.probe ? describe(it.probe) : ''); src.title = src.textContent;
     const pc = el('div', 'pcell'); const pr = el('div', 'prog'); const bar = el('div'); bar.style.width = (it.state === 'done' ? 100 : it.pct || 0) + '%'; pr.append(bar);
-    const msg = el('span', 'msg', statusText(it)); msg.title = msg.textContent; pc.append(pr, msg);
+    const msg = el('span', 'msg', statusText(it)); msg.title = it.state === 'error' && it.detail ? msg.textContent + '\n\n' + it.detail : msg.textContent; pc.append(pr, msg);
     const act = el('div', 'act');
     if (it.state === 'done') { const b = el('button', 'ib', 'Show'); b.dataset.act = 'reveal'; b.title = 'Show the result in its folder'; act.append(b); }
     if (it.probe && it.probe.video && S.settings.mode === 'video') { const p = el('button', 'ib ghost', 'Preview'); p.dataset.act = 'compare'; p.title = 'Encode a few seconds with the current settings and compare the picture with the original'; act.append(p); }
@@ -228,7 +228,7 @@ function updateRow(it) {
   row.className = rowClass(it);
   const msg = $('.msg', row);
   msg.textContent = statusText(it);
-  msg.title = msg.textContent;
+  msg.title = it.state === 'error' && it.detail ? msg.textContent + '\n\n' + it.detail : msg.textContent;
   $('.enc', row).textContent = !it.probe ? '' : row.classList.contains('na') ? '–' : encText(it);
   $('.res', row).textContent = it.probe ? resText(it) : '';
   $('.prog > div', row).style.width = (it.state === 'done' ? 100 : it.pct || 0) + '%';
@@ -370,7 +370,8 @@ async function openCompare(it) {
   readForm();
   if (C.item !== it) { $('#cmpPos').value = 50; C.split = 50; C.zoom = 'fit'; }
   C.item = it; C.open = true; C.res = null; C.busy = true; const seq = ++C.seq;
-  $('#cmp').hidden = false; $('#cmpTitle').textContent = it.name; cmpPosText();
+  if ($('#cmp').hidden) C.returnFocus = document.activeElement;
+  $('#cmp').hidden = false; $('#cmpTitle').textContent = it.name; cmpPosText(); $('#cmpClose').focus();
   $('#cmpMsg').textContent = 'Encoding a short sample with the current settings…';
   cmpShow();
   const r = await FF.compare({ path: it.path, probe: it.probe, trim: it.trim }, S.settings, { pos: +$('#cmpPos').value / 100 });
@@ -386,6 +387,7 @@ function closeCompare() {
   C.open = false; C.seq++; C.res = null; C.busy = false;
   $('#cmp').hidden = true; $('#cmpA').removeAttribute('src'); $('#cmpB').removeAttribute('src');
   FF.compareClose();
+  if (C.returnFocus && C.returnFocus.isConnected) C.returnFocus.focus(); C.returnFocus = null;
 }
 function wireCompare() {
   $('#cmpClose').onclick = closeCompare;
@@ -430,7 +432,7 @@ async function start(auto) {
   if (!p.length) return;
   if (S.settings.outMode === 'custom' && !S.settings.outDir) { const d = await FF.pickOutDir(); if (!d) return; S.settings.outDir = d; writeForm(); settingsChanged(true); }
   S.running = true; S.batch = { ids: p.map((i) => i.id), mode: S.settings.mode, outMode: S.settings.outMode };
-  for (const it of p) { it.state = 'queued'; it.pct = 0; it.msg = ''; it.label = ''; it.encLabel = ''; it.kept = null; it.quality = null; it.auto = null; it.secondPass = false; it.placeNote = null; it.doneTarget = targetText(S.settings); }
+  for (const it of p) { it.state = 'queued'; it.pct = 0; it.msg = ''; it.detail = ''; it.label = ''; it.encLabel = ''; it.kept = null; it.quality = null; it.auto = null; it.secondPass = false; it.placeNote = null; it.doneTarget = targetText(S.settings); }
   renderList();
   const ok = await FF.start(p.map((i) => ({ id: i.id, path: i.path, probe: i.probe, trim: i.trim })), S.settings, auto === true);
   if (!ok) { S.running = false; S.batch = null; for (const it of p) it.state = 'ready'; renderList(); }
@@ -444,9 +446,19 @@ async function openAbout() {
   $('#aboutFf').title = a.ffmpegPath || '';
   $('#aboutData').textContent = a.data + (a.portable ? '  (portable: everything FrameForge keeps is here)' : '  (the folder next to FrameForge.exe cannot be written, so Windows’ settings folder is used)');
   $('#aboutCopy').textContent = '© ' + Math.max(2026, a.year) + ' Ilker Yenice';
-  $('#about').hidden = false; $('#aboutClose').focus();
+  aboutReturn = document.activeElement; $('#about').hidden = false; $('#aboutClose').focus();
 }
-const closeAbout = () => { $('#about').hidden = true; };
+let aboutReturn = null;
+const closeAbout = () => { $('#about').hidden = true; if (aboutReturn && aboutReturn.isConnected) aboutReturn.focus(); aboutReturn = null; };
+// keep Tab inside an open dialog (preview or About), as in a normal Windows dialog
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab') return;
+  const box = !$('#about').hidden ? $('#about') : !$('#cmp').hidden ? $('#cmp') : null; if (!box) return;
+  const f = [...box.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')].filter((x) => !x.disabled && x.offsetParent);
+  if (!f.length) return;
+  const i = f.indexOf(document.activeElement);
+  if (e.shiftKey ? i <= 0 : i === f.length - 1 || i < 0) { e.preventDefault(); (e.shiftKey ? f[f.length - 1] : f[0]).focus(); }
+});
 function wireAbout() {
   $('#brand').onclick = openAbout;
   $('#aboutClose').onclick = closeAbout;
@@ -494,6 +506,7 @@ function wire() {
   FF.on('watch', (w) => { S.watchDir = w.dir; watchLabel(w.dir); if (w.error) $('#summary').textContent = w.error; });
   FF.on('watch-add', (items) => { addItems(items, true); start(true); });
   FF.on('ff-update', (u) => { S.ffUpdate = u; renderChips(); });
+  FF.on('adding', (p) => { if (!p.end) $('#summary').textContent = `Reading files… ${p.done} of ${p.total}`; });
   FF.on('undo', (n) => { $('#undoBtn').hidden = !n || S.running; S.undoCount = n; });
   $('#undoBtn').onclick = async () => {
     $('#undoBtn').disabled = true;

@@ -19,7 +19,6 @@ const SPEED = {
   svt:   { fast: '10', balanced: '8', best: '5' },
 };
 const HW_NAME = { nvenc: 'NVIDIA', qsv: 'Intel', amf: 'AMD', cpu: 'CPU' };
-const CPU_ENC = { h264: 'libx264', hevc: 'libx265', av1: 'libaom-av1' };
 const QSV_DEC = { h264: 'h264_qsv', hevc: 'hevc_qsv', av1: 'av1_qsv', vp9: 'vp9_qsv', mpeg2video: 'mpeg2_qsv', vc1: 'vc1_qsv' };
 const GPU_DECODABLE = new Set(['h264', 'hevc', 'av1', 'vp9', 'mpeg2video']);
 const PIX_420 = new Set(['yuv420p', 'yuvj420p', 'nv12', 'yuv420p10le', 'p010le']);
