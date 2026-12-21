@@ -337,8 +337,9 @@ function buildPlan(item, settings, caps, lane) {
   if (c === 'webm' && codec !== 'av1') { codec = 'av1'; notes.push('WebM needs AV1 here; codec switched to AV1.'); }
   // ffmpeg cannot write AV1 into MOV ("av1 only supported in MP4"): such a file becomes MP4 (a .mov kept in its own
   // format when overwriting gets HEVC instead, so it can stay a .mov)
+  const ownMovKept = s.outMode === 'replace' && s.sameFormat && own === 'mov';
   if (c === 'mov' && codec === 'av1') {
-    if (keptFormat) { codec = 'hevc'; notes.push('MOV cannot hold AV1; this .mov is converted to HEVC so it can stay a .mov.'); }
+    if (keptFormat || ownMovKept) { codec = 'hevc'; notes.push('MOV cannot hold AV1; this .mov is converted to HEVC so it can stay a .mov.'); }
     else { c = 'mp4'; notes.push('MOV cannot hold AV1; the result is MP4 instead.'); }
   }
 

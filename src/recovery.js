@@ -96,7 +96,7 @@ function settleReplace(r, ctx) {
   }
   // 4. no result anywhere: bring the original back
   if (!lst(r.original)) {
-    const src = where === 'folder' ? (backupOk() ? { data: folderCopy } : null) : recycleFind(r.original, r.at, r.origSize == null ? -1 : r.origSize);
+    const src = where === 'folder' ? (backupOk() ? { data: folderCopy } : null) : recycleFind(r.original, r.at, r.origSize == null ? -1 : r.origSize, r.size);
     if (src) { placeNoReplace(src.data, r.original, log, { exact: true }); if (src.info) { try { fs.unlinkSync(src.info); } catch {} } log('recovery: no result found; original restored ' + r.original); return 'nothing'; }
   }
   log('recovery: could not settle overwrite of ' + r.original + ' yet (original not found); will retry'); return 'open';

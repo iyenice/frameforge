@@ -291,4 +291,19 @@ t('Recycle Bin lookup takes the original by its size, not a later file deleted f
   try { const hit = recycleFind(orig, t0, 1000); assert(hit && hit.data.endsWith('$RAAA.mp4'), 'found the original, not the newer result'); assert.strictEqual(recycleFind(orig, t0, 999), null, 'nothing when no size matches'); }
   finally { delete process.env.FRAMEFORGE_RECYCLE; }
 });
+t('Recycle Bin: when no entry has the exact size, a single entry that is not the result is accepted; the result never is', () => {
+  const { recycleFind } = require('../src/recycle');
+  const bin = fs.mkdtempSync(path.join(ROOT, 'bin2-')); const sid = path.join(bin, 'S-1'); fs.mkdirSync(sid);
+  const orig = 'C:\\Videos\\clip.mp4';
+  const info = (p, size, t) => { const pb = Buffer.from(p + '\0', 'utf16le'); const b = Buffer.alloc(28 + pb.length); b.writeBigInt64LE(2n, 0); b.writeBigInt64LE(BigInt(size), 8); b.writeBigInt64LE(BigInt(t + 11644473600000) * 10000n, 16); b.writeUInt32LE(pb.length / 2, 24); pb.copy(b, 28); return b; };
+  const t0 = Date.now(); process.env.FRAMEFORGE_RECYCLE = bin;
+  try {
+    fs.writeFileSync(path.join(sid, '$IAAA.mp4'), info(orig, 1004, t0 + 1000)); fs.writeFileSync(path.join(sid, '$RAAA.mp4'), Buffer.alloc(1000));
+    assert(recycleFind(orig, t0, 1000, 400), 'size recorded slightly differently: still found');
+    fs.writeFileSync(path.join(sid, '$IBBB.mp4'), info(orig, 400, t0 + 9000)); fs.writeFileSync(path.join(sid, '$RBBB.mp4'), Buffer.alloc(400));
+    const h = recycleFind(orig, t0, 1000, 400); assert(h && h.data.endsWith('$RAAA.mp4'), 'never the result (400 bytes)');
+    fs.rmSync(path.join(sid, '$IAAA.mp4')); fs.rmSync(path.join(sid, '$RAAA.mp4'));
+    assert.strictEqual(recycleFind(orig, t0, 1000, 400), null, 'only the result left: nothing is restored');
+  } finally { delete process.env.FRAMEFORGE_RECYCLE; }
+});
 console.log(`${pass} passed, ${fail} failed`); fs.rmSync(ROOT, { recursive: true, force: true }); process.exit(fail ? 1 : 0);

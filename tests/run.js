@@ -281,6 +281,8 @@ if (hasHdr) {
     assert.strictEqual(B.buildPlan(dv5, { vcodec: 'hevc' }, FULLF).badColours, true);
     assert.strictEqual(B.buildPlan(hlg, { vcodec: 'hevc' }, FULLF).badColours, false, 'HLG kept as HDR is fine');
     assert.strictEqual(B.buildPlan(hlg, { vcodec: 'h264' }, FULLF).badColours, false, 'tone mapped to SDR is fine');
+    const noZ = Object.assign({}, FULLF, { filters: FULLF.filters.filter((f) => f !== 'zscale') });
+    assert.strictEqual(B.buildPlan(hlg, { vcodec: 'h264' }, noZ).badColours, true, 'HDR to 8-bit with no way to tone map');
   });
   t('preview stills work in a folder with % in its name', () => {
     const d = path.join(OUT, '100% Projects'); fs.mkdirSync(d, { recursive: true });
@@ -350,6 +352,8 @@ t('AV1 into MOV (ffmpeg cannot): the result becomes MP4; a .mov kept in its own 
   const movItem = { path: rot.path, probe: rot.probe, trim: rot.trim };
   const p2 = B.buildPlan(movItem, { vcodec: 'av1', container: 'mp4', outMode: 'replace', sameFormat: true }, NONE); assert.strictEqual(p2.ext, 'mov');
   assert(p2.attempts.every((a) => !a.args.some((x) => /av1|aom/.test(x))), 'no AV1 encoder for a .mov');
+  const p3 = B.buildPlan(movItem, { vcodec: 'av1', container: 'mov', outMode: 'replace', sameFormat: true }, NONE); assert.strictEqual(p3.ext, 'mov', 'chosen MOV + keep format: still a .mov');
+  assert(p3.attempts.every((a) => !a.args.some((x) => /av1|aom/.test(x))));
 });
 t('title, dates and other file tags are carried into the result', () => {
   const src = path.join(OUT, 'tagged.mp4');

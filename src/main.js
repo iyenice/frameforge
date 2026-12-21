@@ -230,7 +230,8 @@ async function addPaths(paths) {
     while (i < files.length) {
       const k = i++; const f = files[k];
       const pr = await probeFile(f);
-      items[k] = { id: nextId++, path: f, name: path.basename(f), dir: path.dirname(f), probe: pr.error ? null : pr, error: pr.error || null };
+      let mt = 0; try { mt = fs.statSync(f).mtimeMs; } catch {}
+      items[k] = { id: nextId++, path: f, name: path.basename(f), dir: path.dirname(f), mtime: mt, probe: pr.error ? null : pr, error: pr.error || null };
       done++;
       if (files.length >= 20 && Date.now() - last > 250) { last = Date.now(); send('adding', { done, total: files.length }); }
     }
@@ -589,7 +590,7 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
   let note = null; const rec = { original: item.path, placed: finalOut, size, at: Date.now(), where: 'bin' };
   const ost = lst(item.path);
   // the checks above compared the result with the file as it was when it was added: it must still be that file
-  if (!ost || !ost.isFile() || (item.probe.size && ost.size !== item.probe.size)) return drop('the original changed on disk after it was added (add it again to convert the new version)');
+  if (!ost || !ost.isFile() || (item.probe.size && ost.size !== item.probe.size) || (item.mtime && Math.abs(ost.mtimeMs - item.mtime) > 1)) return drop('the original changed on disk after it was added (add it again to convert the new version)');
   rec.origSize = ost.size;
   const jr = { original: item.path, tmp: tmpOut, tmpSince: tmpOutputs.get(tmpOut) || 0, final: finalOut, size, at: rec.at, where: 'bin', origSize: ost ? ost.size : -1, origMtime: ost ? ost.mtimeMs : 0 };
   const settle = () => { const i = journal.replace.indexOf(jr); if (i >= 0) journal.replace.splice(i, 1); saveJournal(); };
@@ -630,7 +631,7 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
     let restoredOrig = false;
     try {
       if (FAULT === 'fail-place-norestore') throw new Error('test'); // tests only
-      const back = rec.where === 'folder' ? (fs.existsSync(rec.backup) ? { data: rec.backup } : null) : recycleFind(rec.original, rec.at, rec.origSize);
+      const back = rec.where === 'folder' ? (fs.existsSync(rec.backup) ? { data: rec.backup } : null) : recycleFind(rec.original, rec.at, rec.origSize, rec.size);
       if (back) { placeNoReplace(back.data, rec.original, log, { exact: true }); if (back.info) { try { fs.unlinkSync(back.info); } catch {} } restoredOrig = true; }
     } catch {}
     if (!restoredOrig) {
@@ -674,7 +675,7 @@ async function undoReplace() {
   const failed = [], restoredPaths = []; let restored = 0;
   for (const e of [...undoLog.entries].reverse()) {
     try {
-      const src = e.where === 'folder' ? (fs.existsSync(e.backup) ? { data: e.backup } : null) : recycleFind(e.original, e.at, e.origSize == null ? -1 : e.origSize);
+      const src = e.where === 'folder' ? (fs.existsSync(e.backup) ? { data: e.backup } : null) : recycleFind(e.original, e.at, e.origSize == null ? -1 : e.origSize, e.size);
       if (!src) throw new Error('the original is no longer in the ' + (e.where === 'folder' ? '"FrameForge originals" folder' : 'Recycle Bin'));
       if (e.original.toLowerCase() !== e.placed.toLowerCase() && fs.existsSync(e.original)) throw new Error('a file already exists at the original path');
       let aside = null;
@@ -1189,14 +1190,21 @@ function wireIpc() {
       if (c !== 1) return false;
       if (auto && watcher) watchReplaceOk = true;
     }
-    startQueue(items, s, auto === true).catch((e) => { log('queue failed: ' + (e && e.stack || e)); for (const i of items) send('job', { id: i.id, state: 'error', msg: 'FrameForge could not start this conversion (details in the log).' }); send('queue-done', {}); });
+    startQueue(items, s, auto === true).catch(async (e) => {
+      // a lane threw outside its own error handling: stop the others, wait for them, then report (finished files keep
+      // their result; only those not finished are marked as failed in the window)
+      log('queue failed: ' + (e && e.stack || e));
+      busy = true; cancelAll();
+      for (let t = Date.now(); (running.size || placing) && Date.now() - t < 15000;) await new Promise((r) => setTimeout(r, 100));
+      busy = false; cancelled = false; send('queue-done', { failed: true });
+    });
     return true;
   });
   handle('cancel', () => cancelAll());
   handle('save-settings', (_e, s) => { if (!s || typeof s !== 'object') return; settings = Object.assign({ lastFfCheck: settings.lastFfCheck, hwCache: settings.hwCache }, s); saveSettings(); });
   // not while converting: test encodes would compete with the running jobs for the graphics card and could be
   // cached as "not available"
-  handle('detect', () => { if (busy || running.size) return capsPromise; for (const k of Object.keys(pathStats)) delete pathStats[k]; capsPromise = detectHardware(true); return capsPromise; });
+  handle('detect', () => { if (busy || running.size) return { busy: true }; for (const k of Object.keys(pathStats)) delete pathStats[k]; capsPromise = detectHardware(true); return capsPromise; });
   handle('reveal', (_e, p) => { if (str(p) && fs.existsSync(p)) shell.showItemInFolder(p); });
   handle('open-log', () => shell.openPath(logFile()));
   handle('about', () => ({
@@ -1242,7 +1250,7 @@ if (!app.requestSingleInstanceLock()) app.quit();
 else {
   // leftovers from a crash: cleaned only once this copy owns the data folder (a second copy must not empty the
   // temp folder of the one already running); Chromium's own scoped_dir folders hold its single-instance socket
-  if (PORTABLE) { try { for (const n of fs.readdirSync(PORTABLE.tmp)) if (!n.startsWith('scoped_dir')) fs.rmSync(path.join(PORTABLE.tmp, n), { recursive: true, force: true }); } catch {} }
+  if (PORTABLE) { try { for (const n of fs.readdirSync(PORTABLE.tmp)) if (process.platform !== 'linux' || !n.startsWith('scoped_dir')) fs.rmSync(path.join(PORTABLE.tmp, n), { recursive: true, force: true }); } catch {} }
   app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
   app.whenReady().then(() => {
     T_READY = Date.now();
