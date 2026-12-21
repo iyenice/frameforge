@@ -248,4 +248,47 @@ t('Undo cannot be saved during recovery: the record is kept and the next start r
   w.undo.entries.length = 0; const r2 = w.run();
   assert.deepStrictEqual(r2.done, ['a.mov']); assert.strictEqual(w.undo.entries.length, 1); assert.strictEqual(w.left(), null);
 });
+console.log('mutation-found gaps');
+t('same file name: a result that happens to have the original size is not mistaken for the original (time differs)', () => {
+  const w = world(); const o = w.file('a.mp4', 'R'.repeat(ORIG.length), 0); fs.writeFileSync(path.join(w.bin, 'a.mp4'), ORIG); // the placed result: same size as the original, newer time
+  w.rec({ tmp: [], replace: [{ original: o, tmp: path.join(w.media, '~ff-1-1.mp4'), tmpSince: since(), final: o, size: ORIG.length, at: Date.now(), where: 'bin', origSize: ORIG.length, origMtime: Date.now() - 3600e3 }] });
+  const r = w.run(); assert.deepStrictEqual(r.done, ['a.mp4'], 'treated as a finished overwrite'); assert.strictEqual(w.undo.entries.length, 1, 'Undo recorded');
+});
+t('a new file now sits at the original name, no result anywhere: it is not replaced by the original from the bin', () => {
+  const w = world(); const o = w.file('a.mov', 'a new file the user made', 0); fs.writeFileSync(path.join(w.bin, 'a.mov'), ORIG);
+  w.rec({ tmp: [], replace: [{ original: o, tmp: path.join(w.media, '~ff-1-1.mp4'), tmpSince: since(), final: path.join(w.media, 'a.mp4'), size: RESULT.length, at: Date.now(), where: 'bin', origSize: ORIG.length, origMtime: 1 }] });
+  w.run(); assert.strictEqual(fs.readFileSync(o, 'utf8'), 'a new file the user made'); assert(fs.existsSync(path.join(w.bin, 'a.mov')), 'original stays safe in the bin');
+});
+t('a file created at the original name at the very moment of restore (race) is not replaced', () => {
+  const w = world(); const o = path.join(w.media, 'a.mov'); fs.writeFileSync(path.join(w.bin, 'a.mov'), ORIG);
+  w.rec({ tmp: [], replace: [{ original: o, tmp: path.join(w.media, '~ff-1-1.mp4'), tmpSince: since(), final: path.join(w.media, 'a.mp4'), size: RESULT.length, at: Date.now(), where: 'bin', origSize: ORIG.length, origMtime: 1 }] });
+  const realL = fs.linkSync, realR = fs.renameSync; let raced = false;
+  const race = () => { if (!raced) { raced = true; fs.writeFileSync(o, 'raced in'); } };
+  fs.linkSync = (a, b) => { if (b === o) race(); return realL(a, b); }; fs.renameSync = (a, b) => { if (b === o) race(); return realR(a, b); };
+  try { w.run(); } finally { fs.linkSync = realL; fs.renameSync = realR; }
+  assert.strictEqual(fs.readFileSync(o, 'utf8'), 'raced in'); assert(fs.existsSync(path.join(w.bin, 'a.mov')), 'original still safe in the bin');
+});
+console.log('second independent audit');
+t('same name: crash after the result was linked into place, temp name still there: finished, Undo recorded, result kept', () => {
+  const w = world(); const o = path.join(w.media, 'a.mp4'); const tmp = w.file('~ff-1-1.mp4', RESULT); fs.linkSync(tmp, o); fs.writeFileSync(path.join(w.bin, 'a.mp4'), ORIG);
+  w.rec({ tmp: [], replace: [{ original: o, tmp, tmpSince: since(), final: o, size: RESULT.length, at: Date.now(), where: 'bin', origSize: ORIG.length, origMtime: 1 }] });
+  const r = w.run(); assert.deepStrictEqual(r.done, ['a.mp4']); assert.strictEqual(w.undo.entries.length, 1); assert.strictEqual(fs.readFileSync(o, 'utf8'), RESULT); assert(!fs.existsSync(tmp));
+});
+t('same name: another program made a file at the name after the original was trashed: the checked result is kept, not deleted', () => {
+  const w = world(); const o = w.file('a.mp4', 'another program', 0); const tmp = w.file('~ff-1-1.mp4', RESULT); fs.writeFileSync(path.join(w.bin, 'a.mp4'), ORIG);
+  w.rec({ tmp: [], replace: [{ original: o, tmp, tmpSince: since(), final: o, size: RESULT.length, at: Date.now(), where: 'bin', origSize: ORIG.length, origMtime: 1 }] });
+  w.run(); assert.strictEqual(fs.readFileSync(o, 'utf8'), 'another program'); assert.strictEqual(fs.readFileSync(path.join(w.media, 'a (1).mp4'), 'utf8'), RESULT, 'result saved beside it'); assert.strictEqual(w.undo.entries.length, 1);
+});
+t('Recycle Bin lookup takes the original by its size, not a later file deleted from the same path', () => {
+  const { recycleFind } = require('../src/recycle');
+  const bin = fs.mkdtempSync(path.join(ROOT, 'bin-')); const sid = path.join(bin, 'S-1'); fs.mkdirSync(sid);
+  const orig = 'C:\\Videos\\clip.mp4';
+  const info = (p, size, t) => { const pb = Buffer.from(p + '\0', 'utf16le'); const b = Buffer.alloc(28 + pb.length); b.writeBigInt64LE(2n, 0); b.writeBigInt64LE(BigInt(size), 8); b.writeBigInt64LE(BigInt(t + 11644473600000) * 10000n, 16); b.writeUInt32LE(pb.length / 2, 24); pb.copy(b, 28); return b; };
+  const t0 = Date.now();
+  fs.writeFileSync(path.join(sid, '$IAAA.mp4'), info(orig, 1000, t0 + 1000)); fs.writeFileSync(path.join(sid, '$RAAA.mp4'), Buffer.alloc(1000, 1)); // the original
+  fs.writeFileSync(path.join(sid, '$IBBB.mp4'), info(orig, 400, t0 + 9000)); fs.writeFileSync(path.join(sid, '$RBBB.mp4'), Buffer.alloc(400, 2)); // the result, deleted later
+  process.env.FRAMEFORGE_RECYCLE = bin;
+  try { const hit = recycleFind(orig, t0, 1000); assert(hit && hit.data.endsWith('$RAAA.mp4'), 'found the original, not the newer result'); assert.strictEqual(recycleFind(orig, t0, 999), null, 'nothing when no size matches'); }
+  finally { delete process.env.FRAMEFORGE_RECYCLE; }
+});
 console.log(`${pass} passed, ${fail} failed`); fs.rmSync(ROOT, { recursive: true, force: true }); process.exit(fail ? 1 : 0);

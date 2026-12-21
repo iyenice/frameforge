@@ -276,6 +276,17 @@ if (hasHdr) {
     const pp = parseProbe({ format: { duration: '1' }, streams: [{ index: 0, codec_type: 'video', codec_name: 'hevc', width: 1920, height: 1080, pix_fmt: 'yuv420p10le', color_transfer: 'arib-std-b67', side_data_list: [{ side_data_type: 'DOVI configuration record', dv_profile: 8, dv_bl_signal_compatibility_id: 4 }] }] });
     assert.deepStrictEqual(pp.video.dovi, { profile: 8, compat: 4 }); assert(pp.video.hdr);
   });
+  t('overwrite never replaces an original when the colours are known to come out wrong (Dolby Vision 5)', () => {
+    const dv5 = { path: pq.path, trim: pq.trim, probe: Object.assign({}, pq.probe, { video: Object.assign({}, pq.probe.video, { dovi: { profile: 5, compat: 0 } }) }) };
+    assert.strictEqual(B.buildPlan(dv5, { vcodec: 'hevc' }, FULLF).badColours, true);
+    assert.strictEqual(B.buildPlan(hlg, { vcodec: 'hevc' }, FULLF).badColours, false, 'HLG kept as HDR is fine');
+    assert.strictEqual(B.buildPlan(hlg, { vcodec: 'h264' }, FULLF).badColours, false, 'tone mapped to SDR is fine');
+  });
+  t('preview stills work in a folder with % in its name', () => {
+    const d = path.join(OUT, '100% Projects'); fs.mkdirSync(d, { recursive: true });
+    const r = spawnSync('ffmpeg', B.grabArgs(hlg.path, { seek: 0.5, dur: 2, frames: [3, 20], size: { w: 320, h: 180 }, pattern: path.join(d, 'src-%d.png') }), { encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr.slice(-300)); assert.deepStrictEqual(fs.readdirSync(d).sort(), ['src-0.png', 'src-1.png']);
+  });
   t('preview stills: by frame number and by time, HDR tone mapped, right size', () => {
     const d = fs.mkdtempSync(path.join(OUT, 'grab'));
     let r = spawnSync('ffmpeg', B.grabArgs(hlg.path, { seek: 0.5, dur: 2, frames: [3, 20, 40], tonemap: B.tonemapChain(hlg.probe.video), size: { w: 640, h: 360 }, pattern: path.join(d, 'a-%d.png') }), { encoding: 'utf8' });
@@ -334,6 +345,22 @@ if (fs.existsSync(path.join(REAL, 'dv84.mov'))) {
 } else console.log('  (real HDR clips skipped: run tests/get-real-hdr.sh)');
 
 console.log('real conversions (CPU path, local ffmpeg)');
+t('AV1 into MOV (ffmpeg cannot): the result becomes MP4; a .mov kept in its own format gets HEVC instead', () => {
+  const p1 = B.buildPlan(h264, { vcodec: 'av1', container: 'mov' }, NONE); assert.strictEqual(p1.ext, 'mp4'); assert(p1.notes.some((x) => /MOV cannot hold AV1/.test(x)));
+  const movItem = { path: rot.path, probe: rot.probe, trim: rot.trim };
+  const p2 = B.buildPlan(movItem, { vcodec: 'av1', container: 'mp4', outMode: 'replace', sameFormat: true }, NONE); assert.strictEqual(p2.ext, 'mov');
+  assert(p2.attempts.every((a) => !a.args.some((x) => /av1|aom/.test(x))), 'no AV1 encoder for a .mov');
+});
+t('title, dates and other file tags are carried into the result', () => {
+  const src = path.join(OUT, 'tagged.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', h264.path, '-c', 'copy', '-metadata', 'title=Holiday 2026', '-metadata', 'creation_time=2026-07-01T10:00:00Z', src]);
+  const it = { path: src, probe: probe(src), trim: { start: '', end: '' } };
+  for (const s of [{ vcodec: 'h264', container: 'mp4' }, { mode: 'remux', container: 'mkv' }]) {
+    const r = convert(it, s); const tags = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', r.out])).format.tags || {};
+    const low = Object.fromEntries(Object.entries(tags).map(([k, v]) => [k.toLowerCase(), v]));
+    assert.strictEqual(low.title, 'Holiday 2026', JSON.stringify(tags)); assert(/^2026-07-01/.test(low.creation_time || ''), 'creation time kept: ' + JSON.stringify(tags));
+  }
+});
 t('H.264 MP4, keep audio', () => { const r = convert(h264, { vcodec: 'h264' }); assert.strictEqual(r.p.video.codec, 'h264'); assert.strictEqual(r.p.audio[0].codec, 'aac'); assert(Math.abs(r.p.duration - 4) < 0.2); });
 t('HEVC MP4 720p from 1080p', () => { const r = convert(h264, { vcodec: 'hevc', resolution: '720' }); assert.strictEqual(r.p.video.codec, 'hevc'); assert.strictEqual(r.p.video.height, 720); assert.strictEqual(r.p.video.width, 1280); });
 t('10-bit HDR MKV -> HEVC MP4: stays 10-bit, DTS converted, AC3 kept, sub as mov_text', () => {

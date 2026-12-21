@@ -234,6 +234,8 @@ function hwOrder(s, codec, caps) {
 // ---------- HDR ----------
 // HDR (PQ or HLG) -> SDR BT.709 on the CPU. Needs the zscale filter (in the full and essentials gyan.dev builds).
 function hdrKind(v) { return !v || !v.hdr ? null : v.transfer === 'arib-std-b67' ? 'hlg' : 'pq'; }
+// the image sequence name is a pattern (%d): a literal % in the folder (e.g. "100% Projects") must be doubled
+function escapePattern(p) { const s = String(p); const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\')); return s.slice(0, i + 1).replace(/%/g, '%%') + s.slice(i + 1); }
 function tonemapChain(v) {
   const tin = hdrKind(v) === 'hlg' ? 'arib-std-b67' : 'smpte2084';
   // Brightest level in the file, in units of 100 nits (given outright so every ffmpeg version maps the same way).
@@ -276,7 +278,7 @@ function grabArgs(file, o) {
   f.push('format=rgb24');
   const n = (o.frames || o.times).length;
   return ['-hide_banner', '-nostdin', '-v', 'error', '-y', ...(o.seek ? ['-ss', num(o.seek)] : []), ...(o.dur ? ['-t', num(o.dur)] : []), '-i', file,
-    '-map', '0:v:0', '-vf', f.join(','), '-fps_mode', 'passthrough', '-frames:v', String(n), '-start_number', '0', o.pattern];
+    '-map', '0:v:0', '-vf', f.join(','), '-fps_mode', 'passthrough', '-frames:v', String(n), '-start_number', '0', escapePattern(o.pattern)];
 }
 
 function buildPlan(item, settings, caps, lane) {
@@ -330,9 +332,15 @@ function buildPlan(item, settings, caps, lane) {
   const pStr = String(item.path || ''), dot = pStr.lastIndexOf('.'), sep = Math.max(pStr.lastIndexOf('/'), pStr.lastIndexOf('\\'));
   const own = dot > sep + 1 ? SAME_FORMAT[pStr.slice(dot + 1).toLowerCase()] : null;
   const keptFormat = s.outMode === 'replace' && s.sameFormat && !!own && own !== s.container;
-  const c = keptFormat ? own : s.container;
+  let c = keptFormat ? own : s.container;
   let codec = s.vcodec;
   if (c === 'webm' && codec !== 'av1') { codec = 'av1'; notes.push('WebM needs AV1 here; codec switched to AV1.'); }
+  // ffmpeg cannot write AV1 into MOV ("av1 only supported in MP4"): such a file becomes MP4 (a .mov kept in its own
+  // format when overwriting gets HEVC instead, so it can stay a .mov)
+  if (c === 'mov' && codec === 'av1') {
+    if (keptFormat) { codec = 'hevc'; notes.push('MOV cannot hold AV1; this .mov is converted to HEVC so it can stay a .mov.'); }
+    else { c = 'mp4'; notes.push('MOV cannot hold AV1; the result is MP4 instead.'); }
+  }
 
   const au = audioPlan(p, s, c, notes);
   const subs = subsPlan(p, s, c, notes);
@@ -421,7 +429,9 @@ function buildPlan(item, settings, caps, lane) {
   } else if (attempts.length) notes.push(`This ffmpeg build has no CPU encoder for ${codec.toUpperCase()}; only the graphics card can do it.`);
   else return { error: `This ffmpeg build cannot encode ${codec.toUpperCase()} on this PC (no ${cpuEnc[1]} and no working graphics encoder).` };
 
-  return { ext: c, duration: tr.duration, notes, attempts, dims, kbps, out10, trim: tr, comparable: !fps.length && !deint && !toSdr, toSdr, hdrOut, audioKbps: au.kbps, smart, srcKbps, codec, keptFormat };
+  // colours known to come out wrong: never worth replacing an original with
+  const badColours = !!v.hdr && (dv5 || (!out10 && !toSdr));
+  return { ext: c, duration: tr.duration, notes, attempts, dims, kbps, out10, trim: tr, badColours, comparable: !fps.length && !deint && !toSdr, toSdr, hdrOut, audioKbps: au.kbps, smart, srcKbps, codec, keptFormat };
 }
 
 // Tiny test encodes used at startup to see which hardware encoders really work.
@@ -498,4 +508,4 @@ function parseMeasure(stderr) {
 
 function commandLine(exe, args) { return [exe, ...args].map(quoteArg).join(' '); }
 
-module.exports = { stripHdrSide, hdrKind, tonemapChain, hdrEncParams, grabArgs, alreadyConverted, SMART_VMAF, ALIGN_OFFSETS, canSmartSkip, initialSearchQ, qualityRange, qualityValue, srcVideoKbps, measureArgs, alignAllArgs, parseAlignAll, parseMeasure, DEFAULTS, buildPlan, probeArgs, parseTime, fmtTime, splitArgs, commandLine, targetDims, videoEncArgs, HW_NAME, QUALITY };
+module.exports = { escapePattern, stripHdrSide, hdrKind, tonemapChain, hdrEncParams, grabArgs, alreadyConverted, SMART_VMAF, ALIGN_OFFSETS, canSmartSkip, initialSearchQ, qualityRange, qualityValue, srcVideoKbps, measureArgs, alignAllArgs, parseAlignAll, parseMeasure, DEFAULTS, buildPlan, probeArgs, parseTime, fmtTime, splitArgs, commandLine, targetDims, videoEncArgs, HW_NAME, QUALITY };

@@ -20,7 +20,7 @@ const BUILTIN = [
   { name: 'Audio → M4A', s: { mode: 'audio', audioFormat: 'm4a' } },
 ];
 
-const S = { items: [], settings: null, presets: [], caps: { ready: false }, defaults: {}, running: false, selected: null, batch: null };
+const S = { items: [], settings: null, presets: [], caps: { ready: false }, defaults: {}, running: false, selected: null, batch: null, watchIds: new Set() };
 
 // ---------- helpers ----------
 function fmtSize(b) {
@@ -428,7 +428,9 @@ function addItems(items, fromWatch) {
 async function start(auto) {
   if (S.running) { if (auto !== true) FF.cancel(); return; }
   readForm();
-  const p = pending();
+  // an automatic start (watch folder) only takes files the watch folder added and that are waiting for the first time:
+  // never files added by hand, and never ones that failed or were cancelled
+  const p = auto === true ? pending().filter((i) => S.watchIds.has(i.id) && i.state === 'ready') : pending();
   if (!p.length) return;
   if (S.settings.outMode === 'custom' && !S.settings.outDir) { const d = await FF.pickOutDir(); if (!d) return; S.settings.outDir = d; writeForm(); settingsChanged(true); }
   S.running = true; S.batch = { ids: p.map((i) => i.id), mode: S.settings.mode, outMode: S.settings.outMode };
@@ -504,7 +506,7 @@ function wire() {
   const watchLabel = (d) => { $('#watchBtn').textContent = d ? 'Watching: ' + d.split(/[\\/]/).filter(Boolean).pop() + '  ✕' : 'Watch folder: off'; $('#watchBtn').classList.toggle('watching', !!d); $('#watchBtn').title = d ? d + '\nNew videos here are converted with the current settings. Click to stop.' : 'Convert every new video that appears in a folder, while FrameForge is open'; };
   $('#watchBtn').onclick = async () => { readForm(); const r = await FF.watch(!S.watchDir, S.settings); S.watchDir = r.dir; if (r.dir) { S.settings.watchDir = r.dir; settingsChanged(true); } watchLabel(r.dir); };
   FF.on('watch', (w) => { S.watchDir = w.dir; watchLabel(w.dir); if (w.error) $('#summary').textContent = w.error; });
-  FF.on('watch-add', (items) => { addItems(items, true); start(true); });
+  FF.on('watch-add', (items) => { for (const i of items) S.watchIds.add(i.id); addItems(items, true); start(true); });
   FF.on('ff-update', (u) => { S.ffUpdate = u; renderChips(); });
   FF.on('adding', (p) => { if (!p.end) $('#summary').textContent = `Reading files… ${p.done} of ${p.total}`; });
   FF.on('undo', (n) => { $('#undoBtn').hidden = !n || S.running; S.undoCount = n; });
@@ -582,7 +584,7 @@ function wire() {
     if (u.state !== 'running') { it.eta = null; it.fps = 0; it.speed = 0; }
     updateRow(it); updateFooter();
   });
-  FF.on('queue-done', () => { S.running = false; renderList(); updatePreview(); $('#undoBtn').hidden = !S.undoCount; if (S.watchDir && pending().some((i) => i.state === 'ready')) start(true); });
+  FF.on('queue-done', () => { S.running = false; renderList(); updatePreview(); $('#undoBtn').hidden = !S.undoCount; if (S.watchDir && pending().some((i) => i.state === 'ready' && S.watchIds.has(i.id))) start(true); });
 }
 
 function applyFfUpgrade(u) {

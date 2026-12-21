@@ -56,7 +56,7 @@ function placeNoReplace(src, dst, log, opts) {
   throw new Error('no free name for ' + dst);
 }
 function undoHas(undo, r, placed) { return undo.entries.some((e) => e.at === r.at && sameFile(e.placed, placed)); }
-function addUndo(ctx, r, placed, where, backup) { if (!undoHas(ctx.undo, r, placed)) ctx.undo.entries.push({ original: r.original, placed, size: r.size, at: r.at, where, ...(backup ? { backup } : {}) }); return ctx.saveUndo() !== false; }
+function addUndo(ctx, r, placed, where, backup) { if (!undoHas(ctx.undo, r, placed)) ctx.undo.entries.push({ original: r.original, placed, size: r.size, at: r.at, where, ...(r.origSize >= 0 ? { origSize: r.origSize } : {}), ...(backup ? { backup } : {}) }); return ctx.saveUndo() !== false; }
 // one interrupted overwrite; returns 'done', 'nothing' (original was never moved) or 'open' (try again later)
 function settleReplace(r, ctx) {
   const { log, recycleFind } = ctx;
@@ -77,8 +77,10 @@ function settleReplace(r, ctx) {
     if (tmpOurs) fs.unlinkSync(r.tmp);
     log('recovery: original of ' + r.original + ' is in place; nothing to finish'); return 'nothing';
   }
-  // 1. the original never left: drop the unused result (the original is the valid copy)
-  if (origHere && (!same || tmpOurs)) {
+  // 1. the original never left: drop the unused result (the original is the valid copy). With the same name, a file
+  //    there may also be the placed result or someone else's new file: only the size+time fingerprint (above) can tell
+  //    it is the original; records without a fingerprint (older versions) keep the old rule
+  if (origHere && (!same || (tmpOurs && !(r.origSize >= 0)))) {
     if (tmpOurs) fs.unlinkSync(r.tmp);
     log('recovery: overwrite of ' + r.original + ' had not started; original kept'); return 'nothing';
   }
@@ -94,7 +96,7 @@ function settleReplace(r, ctx) {
   }
   // 4. no result anywhere: bring the original back
   if (!lst(r.original)) {
-    const src = where === 'folder' ? (backupOk() ? { data: folderCopy } : null) : recycleFind(r.original, r.at);
+    const src = where === 'folder' ? (backupOk() ? { data: folderCopy } : null) : recycleFind(r.original, r.at, r.origSize == null ? -1 : r.origSize);
     if (src) { placeNoReplace(src.data, r.original, log, { exact: true }); if (src.info) { try { fs.unlinkSync(src.info); } catch {} } log('recovery: no result found; original restored ' + r.original); return 'nothing'; }
   }
   log('recovery: could not settle overwrite of ' + r.original + ' yet (original not found); will retry'); return 'open';

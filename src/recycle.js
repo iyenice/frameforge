@@ -11,7 +11,8 @@ function parseRecycleInfo(buf) {
   else p = buf.slice(24, 24 + 520).toString('utf16le');
   return { path: p.replace(/\0.*$/, ''), size, time };
 }
-function recycleFind(original, since) {
+// size (when known): the original's size in bytes, so a later file deleted from the same path is never taken for it
+function recycleFind(original, since, size) {
   const norm = (s) => String(s || '').replace(/^\\\\\?\\/, '').replace(/\//g, '\\').toLowerCase();
   const want = norm(original);
   const roots = process.env.FRAMEFORGE_RECYCLE ? [process.env.FRAMEFORGE_RECYCLE] : [path.parse(original).root + '$Recycle.Bin'];
@@ -24,6 +25,7 @@ function recycleFind(original, since) {
         if (!nm.startsWith('$I')) continue;
         let info; try { info = parseRecycleInfo(fs.readFileSync(path.join(root, sid, nm))); } catch { continue; }
         if (!info || norm(info.path) !== want || info.time < since - 5000) continue;
+        if (size >= 0 && info.size !== size) continue;
         const data = path.join(root, sid, '$R' + nm.slice(2));
         if (fs.existsSync(data) && (!best || info.time > best.time)) best = { info: path.join(root, sid, nm), data, time: info.time };
       }
