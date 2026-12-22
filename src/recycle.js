@@ -17,6 +17,7 @@ function parseRecycleInfo(buf) {
 function recycleFind(original, since, size, notSize) {
   const norm = (s) => String(s || '').replace(/^\\\\\?\\/, '').replace(/\//g, '\\').toLowerCase();
   const want = norm(original);
+  const wantExt = path.extname(String(original || '')).toLowerCase();
   const roots = process.env.FRAMEFORGE_RECYCLE ? [process.env.FRAMEFORGE_RECYCLE] : [path.parse(original).root + '$Recycle.Bin'];
   let best = null; const loose = [];
   for (const root of roots) {
@@ -24,7 +25,7 @@ function recycleFind(original, since, size, notSize) {
     for (const sid of sids) {
       let names = []; try { names = fs.readdirSync(path.join(root, sid)); } catch { continue; }
       for (const nm of names) {
-        if (!nm.startsWith('$I')) continue;
+        if (!nm.startsWith('$I') || path.extname(nm).toLowerCase() !== wantExt) continue; // the bin keeps the extension: skip the rest unread
         let info; try { info = parseRecycleInfo(fs.readFileSync(path.join(root, sid, nm))); } catch { continue; }
         if (!info || norm(info.path) !== want || info.time < since - 5000) continue;
         if (size >= 0 && info.size !== size) { if (notSize >= 0 && info.size !== notSize) loose.push({ info: path.join(root, sid, nm), data: path.join(root, sid, '$R' + nm.slice(2)), time: info.time }); continue; }
@@ -36,4 +37,35 @@ function recycleFind(original, since, size, notSize) {
   if (!best && loose.length === 1 && fs.existsSync(loose[0].data)) best = loose[0];
   return best;
 }
-module.exports = { parseRecycleInfo, recycleFind };
+// How much the Recycle Bin of a drive holds. Windows sends a file that does not fit to nowhere: with no dialog
+// (as here) a file larger than the limit is deleted for good, and a batch larger than the limit pushes its own
+// earliest originals out. Returns { max: bytes or null when unknown, nuke: true when the bin is switched off }.
+function parseBinReg(text) {
+  const num = (k) => { const m = new RegExp(k + '\\s+REG_DWORD\\s+0x([0-9a-f]+)', 'i').exec(text || ''); return m ? parseInt(m[1], 16) : null; };
+  const mb = num('MaxCapacity'), nuke = num('NukeOnDelete');
+  return { max: mb != null ? mb * 1048576 : null, nuke: nuke === 1 };
+}
+async function binLimits(file, run) {
+  if (process.env.FRAMEFORGE_BIN_LIMITS) { try { return JSON.parse(process.env.FRAMEFORGE_BIN_LIMITS); } catch { return null; } } // tests only
+  if (process.platform !== 'win32') return null;
+  const root = path.parse(file).root;
+  if (!/^[a-z]:\\$/i.test(root)) return null; // network shares have no Recycle Bin (the originals folder is used there)
+  const mv = await run('mountvol', [root, '/L'], 5000);
+  const guid = /\{[0-9a-f-]+\}/i.exec(mv.stdout || '');
+  let lim = { max: null, nuke: false };
+  if (guid) {
+    const r = await run('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\' + guid[0]], 5000);
+    if (r.ok) lim = parseBinReg(r.stdout);
+  }
+  if (lim.max == null) { try { const st = fs.statfsSync(root); lim.max = Math.floor(st.blocks * st.bsize * 0.05); lim.guess = true; } catch {} } // Windows' default is about 5 % of the drive
+  return lim;
+}
+// Can this original go to the Recycle Bin and stay there until Undo? used: bytes this batch already put in that bin.
+// A margin of 10 % stays free, because other programs may delete files meanwhile.
+function binDecision(lim, used, size) {
+  if (!lim) return { bin: true };
+  if (lim.nuke) return { bin: false, why: 'the Recycle Bin is switched off for this drive' };
+  if (lim.max != null && (used || 0) + size > lim.max * 0.9) return { bin: false, why: size > lim.max * 0.9 ? 'the original is too large for the Recycle Bin' : 'the Recycle Bin is too small for all the originals of this batch' };
+  return { bin: true };
+}
+module.exports = { parseRecycleInfo, recycleFind, parseBinReg, binLimits, binDecision };

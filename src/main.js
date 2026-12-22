@@ -186,7 +186,11 @@ function friendlyError(raw, ctx) {
   if (/Conversion failed|ffmpeg wrote no output/i.test(t)) return 'ffmpeg stopped without making a result. Details are in the log.';
   return null;
 }
+// while new ffmpeg files are being moved into place, ffprobe is briefly missing: wait instead of failing the file
+let swapEnd = null;
+const swapIdle = () => (swapping && swapEnd ? swapEnd : Promise.resolve());
 async function probeFile(file) {
+  await swapIdle();
   const r = await run(FFPROBE, ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file], 60000);
   if (!r.ok) {
     let size = -1; try { size = fs.statSync(file).size; } catch {}
@@ -266,6 +270,9 @@ function outputPath(item, s, ext) {
 let watchReplaceOk = false;
 let queue = [], running = new Set(), busy = false, cancelled = false, blocker = null, activeSettings = null, activeWorkers = 1, capsPromise = null;
 let replaceBatchReset = false;
+// bytes of originals this Undo batch put in each drive's Recycle Bin, and each drive's Recycle Bin limits
+const binUsed = new Map(); let binLimitCache = new Map();
+function binLimitsFor(file) { const root = path.parse(file).root.toLowerCase(); if (!binLimitCache.has(root)) binLimitCache.set(root, require('./recycle').binLimits(file, run).catch(() => null)); return binLimitCache.get(root); }
 const tmpOutputs = new Map(); let placing = 0; // partial results next to the user's files; overwrite steps in progress
 
 // ---------- crash safety ----------
@@ -291,9 +298,9 @@ function recoverInterrupted() {
   loadUndo();
   const r = recoverJournal(journalFile(), { undo: undoLog, saveUndo, recycleFind: (...a) => require('./recycle').recycleFind(...a), log });
   journal.replace = r.keep; leftoverTmp = r.leftTmp;
-  return { done: r.done, open: r.open };
+  return { done: r.done, open: r.open, gone: r.gone || [] };
 }
-let recovered = { done: [], open: [] };
+let recovered = { done: [], open: [], gone: [] };
 const pathStats = {}; // attempt label -> { ok, fail } for this session
 
 function runAttempt(job, attempt, tmpOut, duration, rawArgs, silent) {
@@ -587,6 +594,9 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
   if (pr.audio.length < wantAudio) return drop(`the result is missing sound (${pr.audio.length} of ${wantAudio} audio tracks)`);
   const bad = await checkResult(item, plan, tmpOut, pr, job);
   if (bad) return drop(bad);
+  // tracks the settings leave out (only the first audio track, no subtitles…) are gone once Undo is cleared: say so
+  const lostA = item.probe.audio.length - pr.audio.length, lostS = item.probe.subs.length - pr.subs.length;
+  const lostTxt = [lostA > 0 && `${lostA} audio track${lostA === 1 ? '' : 's'}`, lostS > 0 && `${lostS} subtitle track${lostS === 1 ? '' : 's'}`].filter(Boolean).join(' and ');
   let note = null; const rec = { original: item.path, placed: finalOut, size, at: Date.now(), where: 'bin' };
   const ost = lst(item.path);
   // the checks above compared the result with the file as it was when it was added: it must still be that file
@@ -597,10 +607,19 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
   // nothing is moved unless the record of this overwrite is safely on disk
   const unrecorded = () => { settle(); const used = placeNoReplace(tmpOut, finalOut.toLowerCase() !== item.path.toLowerCase() ? finalOut : outputPath(item, Object.assign({}, s, { outMode: 'same' }), plan.ext), log);
     return { out: used, note: 'The original was left in place because FrameForge could not save its record of the overwrite (is the data folder locked or full?); the result was saved next to it.' }; };
+  // the Recycle Bin must be able to keep the original until Undo; otherwise Windows deletes it for good
+  const binRoot = path.parse(item.path).root.toLowerCase();
+  const binDec = require('./recycle').binDecision(await binLimitsFor(item.path), binUsed.get(binRoot) || 0, ost.size);
+  if (binDec.bin) binUsed.set(binRoot, (binUsed.get(binRoot) || 0) + ost.size); else log(`original kept out of the Recycle Bin: ${binDec.why} (${item.path})`);
   journal.replace.push(jr); if (!saveJournal()) return unrecorded();
   const fault = (at) => { if (FAULT === at) process.kill(process.pid, 'SIGKILL'); }; // tests only: simulate a hard crash here
   fault('before-trash');
-  try { if (process.env.FRAMEFORGE_NO_TRASH) throw new Error('test'); await shell.trashItem(item.path); }
+  try {
+    if (process.env.FRAMEFORGE_NO_TRASH || !binDec.bin) throw new Error(binDec.why || 'test');
+    await shell.trashItem(item.path);
+    // Windows may delete instead of recycling without saying so; tell the user rather than promise an Undo
+    if (isWin && !recycleFind(item.path, rec.at, ost.size, size)) { note = 'Windows did not keep the original in the Recycle Bin, so Undo cannot bring this one back.'; log('original not found in the Recycle Bin after moving it there: ' + item.path); }
+  }
   catch {
     try {
       const keep = path.join(path.dirname(item.path), 'FrameForge originals');
@@ -610,7 +629,8 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
       while (fs.existsSync(dst)) dst = path.join(keep, `${path.basename(item.path, path.extname(item.path))} (${n++})${path.extname(item.path)}`);
       jr.where = 'folder'; jr.backup = dst; if (!saveJournal()) { if (madeKeep) { try { fs.rmdirSync(keep); } catch {} } return unrecorded(); } // recorded before the move: recovery never has to guess
       await moveFile(item.path, dst); rec.where = 'folder'; rec.backup = dst;
-      note = 'No Recycle Bin here: the original was moved to the "FrameForge originals" folder.';
+      note = binDec.bin ? 'No Recycle Bin here: the original was moved to the "FrameForge originals" folder.'
+        : `The original was moved to the "FrameForge originals" folder, because ${binDec.why}. Undo works from there; delete that folder when you no longer need the originals.`;
     } catch (e) {
       if (madeKeep) { try { fs.rmdirSync(path.join(path.dirname(item.path), 'FrameForge originals')); } catch {} }
       settle();
@@ -652,6 +672,7 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
   undoLog.entries.push(rec);
   // the record stays until Undo is safely saved: if it is not, the next start records Undo again from it
   if (saveUndo()) settle(); else jr.undoPending = true, note = (note ? note + ' ' : '') + 'Undo could not be saved yet; FrameForge records it again at next start.';
+  if (lostTxt) note = (note ? note + ' ' : '') + `The result leaves out ${lostTxt} of the original, as the Audio and Subtitles settings ask; Undo brings the original back with ${Math.max(0, lostA) + Math.max(0, lostS) > 1 ? 'them' : 'it'}.`;
   return { out: finalOut, note };
 }
 
@@ -670,8 +691,13 @@ function saveUndo() {
 }
 function loadUndo() { try { const j = JSON.parse(fs.readFileSync(undoFile(), 'utf8')); if (Array.isArray(j.entries)) undoLog = j; } catch {} }
 const { recycleFind } = require('./recycle');
+let undoing = false;
 async function undoReplace() {
-  if (busy || running.size) return { restored: 0, failed: ['Wait until the current conversion finishes.'], restoredPaths: [] };
+  if (busy || running.size || undoing) return { restored: 0, failed: ['Wait until the current conversion finishes.'], restoredPaths: [] };
+  undoing = true;
+  try { return await undoAll(); } finally { undoing = false; }
+}
+async function undoAll() {
   const failed = [], restoredPaths = []; let restored = 0;
   for (const e of [...undoLog.entries].reverse()) {
     try {
@@ -695,12 +721,14 @@ async function undoReplace() {
     } catch (err) { failed.push(Object.assign({}, e, { error: err.message })); log('undo failed for ' + e.original + ': ' + err.message); }
   }
   undoLog.entries = failed.reverse().map(({ error, ...rest }) => rest); saveUndo();
+  if (!undoLog.entries.length) binUsed.clear();
   return { restored, failed: failed.map((f) => path.basename(f.original) + ': ' + f.error), restoredPaths };
 }
 
 // ---------- newer ffmpeg available & automatic upgrade ----------
 const FF_PAGE = 'https://www.gyan.dev/ffmpeg/builds/';
 let ffVersionLine = '', ffVersionPromise = null, ffChecked = false, ffMissing = false;
+let swapDone = () => {};
 let upgrading = false, swapping = false, upgradeAbort = null, deferredUpgrade = null, lastFfUpgrade = null;
 const failedAutoVersions = new Set();
 
@@ -778,7 +806,12 @@ async function runFfmpegUpgrade(releaseInfo, isAuto, opts) {
       signal,
       env: process.env,
       onProgress: (p) => sendUpgrade(Object.assign({ mode }, p)),
-      beforeInstall: () => { if (busy || running.size) return false; swapping = true; return true; },
+      // a conversion that started during the download keeps the old ffmpeg; the checked new one waits until it ends
+      beforeInstall: async () => {
+        if (busy || running.size) { sendUpgrade({ stage: 'waiting', mode, version: rel.latest }); log('ffmpeg ' + mode + ' ready; waiting for the conversions to finish'); }
+        while (busy || running.size) { if (signal.aborted) return false; await new Promise((r) => setTimeout(r, 1000)); }
+        swapping = true; swapEnd = new Promise((r) => { swapDone = r; }); return true;
+      },
     });
     if (res.deferred) {
       if (isAuto) deferredUpgrade = rel;
@@ -791,7 +824,7 @@ async function runFfmpegUpgrade(releaseInfo, isAuto, opts) {
     ffVersionLine = res.ffmpegLine;
     ffChecked = true;
     ffMissing = false;
-    swapping = false;
+    swapping = false; swapDone();
     ffVersionPromise = Promise.resolve();
     const cleanLine = ffVersionLine.replace(/ Copyright.*/, '');
     send('ff-version', { line: cleanLine, ok: true, missing: false, path: FFMPEG });
@@ -809,7 +842,7 @@ async function runFfmpegUpgrade(releaseInfo, isAuto, opts) {
     sendUpgrade({ stage: 'error', mode, version: targetVersion, error: msg });
     return { ok: false, error: msg };
   } finally {
-    swapping = false;
+    swapping = false; swapDone();
     upgrading = false;
     upgradeAbort = null;
   }
@@ -979,11 +1012,12 @@ async function runJob(job, lane) {
 }
 
 async function startQueue(items, s, auto) {
-  if (busy || queue.length || running.size || ffMissing || swapping) return false;
+  if (busy || queue.length || running.size || ffMissing || swapping || undoing) return false; // Undo moves the same files
   busy = true;
   activeSettings = Object.assign({}, B.DEFAULTS, s);
   cancelled = false;
   replaceBatchReset = activeSettings.outMode === 'replace' && activeSettings.mode !== 'audio' && !auto;
+  binLimitCache = new Map(); if (replaceBatchReset) binUsed.clear();
   try {
     if (capsPromise) await capsPromise;
     queue = items.map((item) => ({ id: item.id, item }));
@@ -1021,10 +1055,19 @@ function cancelAll() {
 // Encodes a few seconds with the current settings and returns matching still frames of source and result.
 const cmpDir = () => path.join(tempDir(), 'frameforge-preview-' + process.pid);
 let cmpJob = null, cmpSeq = 0;
-function cancelCompare() { if (cmpJob) { cmpJob.cancel = true; try { if (cmpJob.child) cmpJob.child.kill(); } catch {} cmpJob = null; } }
+function cancelCompare() { if (cmpJob) { cmpJob.cancel = true; try { if (cmpJob.child) cmpJob.child.kill(); } catch {} for (const k of cmpJob.kids || []) { try { k.kill(); } catch {} } cmpJob = null; } }
+// like run(), but the process stops when the preview is closed or replaced
+function runKillable(job, file, args, timeoutMs) {
+  return new Promise((resolve) => {
+    if (job.cancel) return resolve({ ok: false, stdout: '', stderr: 'cancelled' });
+    const child = execFile(file, args, { timeout: timeoutMs || 30000, maxBuffer: 32 * 1024 * 1024, windowsHide: true },
+      (err, stdout, stderr) => { job.kids.delete(child); resolve({ ok: !err, code: err ? err.code : 0, stdout: String(stdout || ''), stderr: String(stderr || ''), err }); });
+    job.kids.add(child);
+  });
+}
 function clearCompare() { cancelCompare(); try { fs.rmSync(cmpDir(), { recursive: true, force: true }); } catch {} }
 async function comparePreview(item, s0, opts) {
-  if (busy) return { error: 'Wait until the running conversions have finished.' };
+  if (busy || undoing) return { error: 'Wait until the running conversions have finished.' };
   if (upgrading || swapping) return { error: 'Wait until the ffmpeg download has finished.' };
   if (!item || !item.probe) return { error: 'This file cannot be read.' };
   const s = Object.assign({}, B.DEFAULTS, s0);
@@ -1034,7 +1077,7 @@ async function comparePreview(item, s0, opts) {
   const dur = full.duration, v = item.probe.video;
   if (!dur) return { error: 'This file does not report its length, so a sample cannot be cut from it.' };
   cancelCompare(); cancelled = false;
-  const job = { id: 'preview-' + (++cmpSeq), cancel: false }; cmpJob = job;
+  const job = { id: 'preview-' + (++cmpSeq), cancel: false, kids: new Set() }; cmpJob = job;
   const dir = cmpDir();
   try { fs.rmSync(dir, { recursive: true, force: true }); fs.mkdirSync(dir, { recursive: true }); } catch (e) { return { error: 'Cannot write to the temporary folder: ' + e.message }; }
   const len = Math.min(4, dur), pos = Math.max(0, Math.min(1, Number(opts && opts.pos) >= 0 ? Number(opts.pos) : 0.5));
@@ -1072,8 +1115,8 @@ async function comparePreview(item, s0, opts) {
   const srcPick = plan.comparable ? { frames: picks.map((n) => n + off.r) } : { times };
   const outPick = plan.comparable ? { frames: picks.map((n) => n + off.d) } : { times };
   const [g1, g2] = await Promise.all([
-    run(FFMPEG, B.grabArgs(item.path, Object.assign({ seek: start, dur: len, tonemap: srcTm, size: k < 1 ? size : null, pattern: path.join(dir, 'src-%d.png') }, srcPick)), 180000),
-    run(FFMPEG, B.grabArgs(out, Object.assign({ tonemap: outTm, size, pattern: path.join(dir, 'out-%d.png') }, outPick)), 180000),
+    runKillable(job, FFMPEG, B.grabArgs(item.path, Object.assign({ seek: start, dur: len, tonemap: srcTm, size: k < 1 ? size : null, pattern: path.join(dir, 'src-%d.png') }, srcPick)), 180000),
+    runKillable(job, FFMPEG, B.grabArgs(out, Object.assign({ tonemap: outTm, size, pattern: path.join(dir, 'out-%d.png') }, outPick)), 180000),
   ]);
   if (job.cancel) return { cancelled: true };
   const frames = [];
@@ -1254,6 +1297,7 @@ else {
   app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
   app.whenReady().then(() => {
     T_READY = Date.now();
+    for (const d of [process.env.FRAMEFORGE_BIN, (() => { try { return userFfDir(); } catch { return null; } })(), ffDir()]) for (const m of U.repairSwap(d)) log('ffmpeg folder: ' + m);
     FFMPEG = findBin('ffmpeg'); FFPROBE = findBin('ffprobe');
     // preview pictures: only src-N.png / out-N.png from this run's own temporary folder
     protocol.handle('ffprev', (req) => {

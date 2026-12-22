@@ -306,4 +306,38 @@ t('Recycle Bin: when no entry has the exact size, a single entry that is not the
     assert.strictEqual(recycleFind(orig, t0, 1000, 400), null, 'only the result left: nothing is restored');
   } finally { delete process.env.FRAMEFORGE_RECYCLE; }
 });
+
+console.log('Recycle Bin limits');
+t('registry values read: limit in MB, bin switched off', () => {
+  const { parseBinReg } = require('../src/recycle');
+  const a = parseBinReg('\r\nHKEY_CURRENT_USER\\...\\{abc}\r\n    MaxCapacity    REG_DWORD    0x1f40\r\n    NukeOnDelete    REG_DWORD    0x0\r\n');
+  assert.deepStrictEqual(a, { max: 8000 * 1048576, nuke: false });
+  assert.strictEqual(parseBinReg('    NukeOnDelete    REG_DWORD    0x1').nuke, true);
+  assert.strictEqual(parseBinReg('').max, null);
+});
+t('an original that cannot stay in the bin until Undo is not put there', () => {
+  const { binDecision } = require('../src/recycle');
+  const GB = 1073741824, lim = { max: 10 * GB, nuke: false };
+  assert.strictEqual(binDecision(lim, 0, 2 * GB).bin, true, 'fits');
+  assert.match(binDecision(lim, 0, 9.5 * GB).why, /too large/, 'one file bigger than the bin');
+  assert.match(binDecision(lim, 8 * GB, 1.5 * GB).why, /all the originals/, 'the batch would push its own originals out');
+  assert.match(binDecision({ max: 10 * GB, nuke: true }, 0, 1).why, /switched off/);
+  assert.strictEqual(binDecision(null, 0, 100 * GB).bin, true, 'unknown limits: bin (and the result is checked afterwards)');
+});
+
+console.log('records that cannot be settled');
+t('an overwrite whose original and result are both gone is given up after 3 starts, not reported forever', () => {
+  const w = world(); const orig = path.join(w.media, 'gone.mov');
+  w.rec({ tmp: [], replace: [{ original: orig, final: path.join(w.media, 'gone.mp4'), tmp: path.join(w.media, '~ff-9-9.mp4'), size: 10, at: Date.now() - 60000, where: 'bin', origSize: 50, origMtime: 1 }] });
+  assert.strictEqual(w.run().open.length, 1); assert.strictEqual(w.run().open.length, 1);
+  const r3 = w.run(); assert.strictEqual(r3.open.length, 0); assert.deepStrictEqual(r3.gone, ['gone.mov']);
+  assert.strictEqual(w.left(), null, 'record removed');
+  assert.strictEqual(w.run().gone.length, 0, 'and not reported again');
+});
+t('a drive that is away keeps its record for 30 days, then it is dropped', () => {
+  const w = world(); const orig = path.join(w.d, 'unplugged', 'x.mov');
+  const rec = (age) => w.rec({ tmp: [], replace: [{ original: orig, final: orig.replace('.mov', '.mp4'), tmp: path.join(w.d, 'unplugged', '~ff-1-1.mp4'), size: 1, at: Date.now() - age, where: 'bin' }] });
+  rec(5 * 86400000); assert.strictEqual(w.run().open.length, 1, 'recent: kept for when the drive is back');
+  rec(31 * 86400000); const r = w.run(); assert.deepStrictEqual(r.gone, ['x.mov']); assert.strictEqual(w.left(), null);
+});
 console.log(`${pass} passed, ${fail} failed`); fs.rmSync(ROOT, { recursive: true, force: true }); process.exit(fail ? 1 : 0);

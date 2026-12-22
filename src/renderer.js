@@ -62,7 +62,7 @@ const pending = () => S.items.filter((i) => i.probe && !unusable(i) && ['ready',
 function readForm() {
   for (const e of $$('[data-k]')) {
     const k = e.dataset.k;
-    S.settings[k] = e.type === 'checkbox' ? e.checked : NUMERIC.has(k) ? Number(e.value) || S.defaults[k] : e.value;
+    S.settings[k] = e.type === 'checkbox' ? e.checked : k === 'customQ' && e.value.trim() !== '' && Number.isFinite(Number(e.value)) ? Number(e.value) : NUMERIC.has(k) ? Number(e.value) || S.defaults[k] : e.value;
   }
 }
 function writeForm() {
@@ -135,6 +135,7 @@ function renderChips() {
       : u.stage === 'verifying' ? `Verifying ffmpeg${u.version ? ' ' + u.version : ''}…`
       : u.stage === 'extracting' ? `Extracting ffmpeg${u.version ? ' ' + u.version : ''}…`
       : u.stage === 'testing' ? `Testing ffmpeg${u.version ? ' ' + u.version : ''}…`
+      : u.stage === 'waiting' ? `ffmpeg${u.version ? ' ' + u.version : ''} ready, installs when the conversions finish`
       : `Installing ffmpeg${u.version ? ' ' + u.version : ''}…`;
     const chip = el('span', 'chip wait upd', lbl.trim());
     chip.title = 'Downloading and installing the latest ffmpeg release';
@@ -276,6 +277,7 @@ function upgradeProgressText(u) {
   if (u.stage === 'extracting') return `Extracting ffmpeg${v}…`;
   if (u.stage === 'testing') return `Testing ffmpeg${v}…`;
   if (u.stage === 'installing') return `Installing ffmpeg${v}…`;
+  if (u.stage === 'waiting') return `ffmpeg${v} is ready and installs when the conversions finish`;
   if (u.stage === 'done') return `Updated to ffmpeg${v}`;
   if (u.stage === 'error') return `ffmpeg download failed: ${u.error || 'unknown error'}`;
   return '';
@@ -343,6 +345,7 @@ function cmpSplit(pct) {
   C.split = Math.max(0, Math.min(100, pct));
   $('#cmpB').style.clipPath = `inset(0 0 0 ${C.split}%)`;
   $('#cmpBar').style.left = C.split + '%';
+  $('#cmpBar').setAttribute('aria-valuenow', String(Math.round(C.split)));
 }
 function cmpPosText() {
   const it = C.item; if (!it) return;
@@ -405,6 +408,12 @@ function wireCompare() {
   window.addEventListener('mouseup', () => $('#cmp').classList.remove('pan'));
   window.addEventListener('resize', () => { if (C.open) cmpLayout(); });
   window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && C.open) closeCompare(); });
+  // the divider also moves with the keyboard: arrows 5 %, Shift+arrows 1 %, Home/End to the edges
+  $('#cmpBar').addEventListener('keydown', (e) => {
+    const step = e.shiftKey ? 1 : 5, k = e.key;
+    const to = k === 'ArrowLeft' || k === 'ArrowDown' ? C.split - step : k === 'ArrowRight' || k === 'ArrowUp' ? C.split + step : k === 'Home' ? 0 : k === 'End' ? 100 : null;
+    if (to != null) { e.preventDefault(); cmpSplit(to); }
+  });
   $('#cmp').addEventListener('mousedown', (e) => { if (e.target.id === 'cmp') closeCompare(); });
 }
 
@@ -624,6 +633,7 @@ window.addEventListener('unhandledrejection', (e) => fatal(e.reason));
   const rec = init.recovered || { done: [], open: [] };
   const notes = [];
   if (rec.done.length) notes.push(`Finished ${rec.done.length} overwrite${rec.done.length === 1 ? '' : 's'} cut off when FrameForge last closed (${rec.done.join(', ')}). Undo can still put the original${rec.done.length === 1 ? '' : 's'} back.`);
+  if ((rec.gone || []).length) notes.push(`Stopped trying to finish an earlier overwrite of ${rec.gone.join(', ')}: FrameForge could not find the original or the result any more. If the original is still in the Recycle Bin, restore it from there (details in the log).`);
   if (rec.open.length) notes.push(`Could not finish yet: ${rec.open.join(', ')}. Nothing was deleted; FrameForge tries again next start (details in the log).`);
   if (notes.length) $('#summary').textContent = S.notice = notes.join(' ');
   window.__ready = true;

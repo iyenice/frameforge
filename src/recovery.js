@@ -61,7 +61,13 @@ function addUndo(ctx, r, placed, where, backup) { if (!undoHas(ctx.undo, r, plac
 function settleReplace(r, ctx) {
   const { log, recycleFind } = ctx;
   if (!r || typeof r.original !== 'string' || typeof r.final !== 'string' || typeof r.tmp !== 'string' || ![r.original, r.final, r.tmp].every((x) => path.isAbsolute(x))) return 'nothing';
-  if (!fs.existsSync(path.dirname(r.original))) { log('recovery: folder not reachable now, will retry: ' + path.dirname(r.original)); return 'open'; }
+  // a drive that stays away for a month (or a record that cannot be settled after a few starts) is given up on,
+  // so the same notice does not come back at every start; the log keeps the details
+  const MONTH = 30 * 86400000;
+  if (!fs.existsSync(path.dirname(r.original))) {
+    if (Number(r.at) && Date.now() - Number(r.at) > MONTH) { log('recovery: folder still not reachable after 30 days, record dropped: ' + path.dirname(r.original)); return 'gone'; }
+    log('recovery: folder not reachable now, will retry: ' + path.dirname(r.original)); return 'open';
+  }
   const same = sameFile(r.final, r.original);
   // the checked result: our temp name and timing, or our temp name and exactly the size that was checked
   const tmpOurs = ownTemp(r.tmp, r.tmpSince) || (TMP_NAME.test(path.basename(r.tmp)) && (() => { const st = lst(r.tmp); return !!st && st.isFile() && st.size === r.size; })());
@@ -99,26 +105,29 @@ function settleReplace(r, ctx) {
     const src = where === 'folder' ? (backupOk() ? { data: folderCopy } : null) : recycleFind(r.original, r.at, r.origSize == null ? -1 : r.origSize, r.size);
     if (src) { placeNoReplace(src.data, r.original, log, { exact: true }); if (src.info) { try { fs.unlinkSync(src.info); } catch {} } log('recovery: no result found; original restored ' + r.original); return 'nothing'; }
   }
+  r.tries = (Number(r.tries) || 0) + 1;
+  if (r.tries >= 3) { log('recovery: nothing left to finish or restore for ' + r.original + ' after ' + r.tries + ' starts (the Recycle Bin may have been emptied); record dropped'); return 'gone'; }
   log('recovery: could not settle overwrite of ' + r.original + ' yet (original not found); will retry'); return 'open';
 }
 function recoverInterrupted(file, ctx) {
   const { undo, saveUndo, recycleFind, log } = ctx;
   const journalFile = () => file;
-  let text; try { text = fs.readFileSync(journalFile(), 'utf8'); } catch { return { done: [], open: [], keep: [], leftTmp: [] }; }
+  let text; try { text = fs.readFileSync(journalFile(), 'utf8'); } catch { return { done: [], open: [], keep: [], leftTmp: [], gone: [] }; }
   let j; try { j = JSON.parse(text); if (!j || typeof j !== 'object') throw new Error('not an object'); }
   catch (e) {
     const aside = journalFile().replace(/\.json$/, `.unreadable-${Date.now()}.json`);
     try { fs.renameSync(journalFile(), aside); } catch {}
     log('recovery: in-progress record unreadable (' + e.message + '); kept as ' + aside);
-    return { done: [], open: ['the record of unfinished work could not be read (kept as ' + path.basename(aside) + ')'], keep: [], leftTmp: [] };
+    return { done: [], open: ['the record of unfinished work could not be read (kept as ' + path.basename(aside) + ')'], keep: [], leftTmp: [], gone: [] };
   }
-  const done = [], open = [], keep = [];
+  const done = [], open = [], keep = [], gone = [];
   const replaces = Array.isArray(j.replace) ? j.replace : [];
   for (let i = 0; i < replaces.length; i++) {
     const r = replaces[i]; let st;
     try { st = settleReplace(r, { undo, saveUndo, recycleFind, log }); } catch (e) { log('recovery failed for ' + (r && r.original) + ': ' + e.message); st = 'open'; }
     if (st === 'done') done.push(path.basename(r.original));
     if (st === 'open') { keep.push(r); open.push(path.basename(String(r.original))); }
+    if (st === 'gone') gone.push(path.basename(String(r.original)));
     // write progress after every entry, so a crash during recovery resumes where it stopped
     try { writeAtomic(journalFile(), JSON.stringify({ tmp: j.tmp || [], replace: keep.concat(replaces.slice(i + 1)) })); } catch {}
     if (ctx.faultAfterEntry === i) throw new Error('fault: stopped during recovery'); // tests only
@@ -132,6 +141,6 @@ function recoverInterrupted(file, ctx) {
     if (ownTemp(f, since)) { try { fs.unlinkSync(f); log('recovery: removed unfinished ' + f); } catch (e) { leftTmp.push(t); } }
   }
   try { if (keep.length || leftTmp.length) writeAtomic(journalFile(), JSON.stringify({ tmp: leftTmp, replace: keep })); else fs.rmSync(journalFile(), { force: true }); } catch {}
-  return { done, open, keep, leftTmp };
+  return { done, open, keep, leftTmp, gone };
 }
 module.exports = { TMP_NAME, lst, ownTemp, writeAtomic, freeName, placeNoReplace, settleReplace, recoverInterrupted };

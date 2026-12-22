@@ -91,7 +91,7 @@ function lockFile(f) {
   for (let k = 0; k < 40; k++) { sleep(250); try { fs.renameSync(f, f + '.x'); fs.renameSync(f + '.x', f); } catch { return ps; } }
   return ps; // could not confirm the lock; the check below still requires the original to be untouched
 }
-function main() {
+async function main() {
   if (['settings.json', 'last-replace.json', 'frameforge.log'].some((n) => fs.existsSync(path.join(DATA, n)))) { console.log('Refusing to run: ' + DATA + ' already holds FrameForge data. Use an empty folder.'); return finish(); }
   fs.mkdirSync(DATA, { recursive: true });
   // start the test data empty: with these two present, FrameForge does not take over settings or Undo list from %APPDATA%
@@ -100,6 +100,15 @@ function main() {
   say('INFO', 'machine', `${os.cpus().length} threads, ${os.cpus()[0] && os.cpus()[0].model}, ${Math.round(os.totalmem() / 2 ** 30)} GB, Windows ${os.release()}`);
   check('bundled ffmpeg and ffprobe run', run(FF, ['-version']).status === 0 && run(FP, ['-version']).status === 0, FF);
   const ffv = (run(FF, ['-version']).stdout || '').split(/\r?\n/)[0]; say('INFO', 'ffmpeg', ffv);
+  if (isWin) { // the same code the app uses to decide whether an original fits in the Recycle Bin until Undo (read only)
+    try {
+      const { binLimits } = require(path.join(APPDIR, 'resources', 'app', 'src', 'recycle.js'));
+      const runP = (f, a, t) => Promise.resolve((() => { const r = spawnSync(f, a, { encoding: 'utf8', timeout: t, windowsHide: true }); return { ok: r.status === 0, stdout: r.stdout || '', stderr: r.stderr || '' }; })());
+      const lim = await binLimits(WORK, runP);
+      check('Recycle Bin size of this drive can be read', lim && (lim.nuke || lim.max > 0), JSON.stringify(lim));
+      if (lim) say('INFO', 'Recycle Bin', lim.nuke ? 'switched off on this drive (overwrite uses the "FrameForge originals" folder)' : `up to ${(lim.max / 2 ** 30).toFixed(1)} GB${lim.guess ? ' (estimated: Windows default)' : ' (Windows setting)'}; originals that would not fit go to the "FrameForge originals" folder`);
+    } catch (e) { check('Recycle Bin size of this drive can be read', false, e.message); }
+  }
   check('work folder path with non-English letters and > 150 characters is usable', WORK.length > 0, WORK);
 
   const watchDirs = isWin ? [path.join(process.env.APPDATA || '', 'FrameForge'), path.join(process.env.LOCALAPPDATA || '', 'FrameForge'), path.join(process.env.APPDATA || '', 'Electron'), os.tmpdir()] : [];
@@ -288,4 +297,4 @@ function finish() {
   const rep = path.join(HERE, 'qualify-report.txt'); fs.writeFileSync(rep, lines.join(os.EOL));
   console.log('\nReport: ' + rep);
 }
-try { main(); } catch (e) { say('FAIL', 'qualification script stopped', e.stack); finish(); }
+main().catch((e) => { say('FAIL', 'qualification script stopped', e.stack); finish(); });

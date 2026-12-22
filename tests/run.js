@@ -132,6 +132,11 @@ t('canSmartSkip: skips only true shrink-in-place Smart quality video jobs', () =
   assert.strictEqual(check(inter, { vcodec: 'hevc', smart: true }), false, 'deinterlace NOT skipped');
   assert.strictEqual(check(hevc, { vcodec: 'hevc', tenBit: '8bit', smart: true }), false, '10-bit -> 8-bit NOT skipped');
 });
+t('custom quality 0 is kept on the CPU (lossless) and becomes 1 on GPUs, where 0 means "automatic"', () => {
+  const q = (hw, v) => B.qualityValue(hw, 'hevc', { quality: 'custom', customQ: v });
+  assert.strictEqual(q('cpu', 0), 0); assert.strictEqual(q('nvenc', 0), 1); assert.strictEqual(q('qsv', 0), 1);
+  assert.strictEqual(q('cpu', ''), 24, 'empty field: default'); assert.strictEqual(q('cpu', 18), 18); assert.strictEqual(q('cpu', 99), 51);
+});
 t('initialSearchQ interpolates targetVmaf and maps quality tiers', () => {
   assert.strictEqual(B.initialSearchQ('nvenc', 'hevc', { rateMode: 'quality', quality: 'high' }), 25);
   assert.strictEqual(B.initialSearchQ('nvenc', 'hevc', { rateMode: 'vmaf', targetVmaf: 96 }), 21);
@@ -670,6 +675,29 @@ const ta = async (name, fn) => { try { await fn(); pass++; console.log('  ok  ' 
       assert.strictEqual(r.ok, false);
       assert.strictEqual(r.deferred, true);
       assert.strictEqual(fs.readFileSync(path.join(targetDir, 'ffmpeg' + ext), 'utf8'), 'OLD-DEFER');
+    });
+    await ta('updater: a crash in the middle of the swap is repaired at next start (previous ffmpeg put back)', async () => {
+      const d = path.join(OUT, 'upg-crash'); fs.mkdirSync(d, { recursive: true });
+      // crash after ffmpeg moved to .old, before the new one arrived; ffprobe untouched
+      fs.writeFileSync(path.join(d, 'ffmpeg' + ext + '.old'), 'PREV-FF'); fs.writeFileSync(path.join(d, 'ffprobe' + ext), 'PREV-FP');
+      const fixed = U.repairSwap(d);
+      assert.strictEqual(fs.readFileSync(path.join(d, 'ffmpeg' + ext), 'utf8'), 'PREV-FF');
+      assert(!fs.existsSync(path.join(d, 'ffmpeg' + ext + '.old')) && fixed.length === 1, fixed.join());
+      // crash after the new ffmpeg arrived, before the leftover was removed
+      fs.writeFileSync(path.join(d, 'ffprobe' + ext + '.old'), 'OLDER');
+      U.repairSwap(d);
+      assert.strictEqual(fs.readFileSync(path.join(d, 'ffprobe' + ext), 'utf8'), 'PREV-FP', 'the newer file is kept');
+      assert(!fs.existsSync(path.join(d, 'ffprobe' + ext + '.old')));
+      assert.deepStrictEqual(U.repairSwap(path.join(OUT, 'no-such-dir')), []);
+    });
+
+    await ta('updater: a download finished during a conversion waits and installs, it is not downloaded again', async () => {
+      const targetDir = path.join(OUT, 'upg-wait'); fs.mkdirSync(targetDir, { recursive: true });
+      fs.writeFileSync(path.join(targetDir, 'ffmpeg' + ext), 'OLD-WAIT');
+      let asked = 0;
+      const r = await U.upgradeFfmpeg({ targetDir, env: customEnv, runFn: okRun, beforeInstall: async () => { asked++; await new Promise((x) => setTimeout(x, 300)); return true; } });
+      assert.strictEqual(r.ok, true); assert.strictEqual(asked, 1);
+      assert.notStrictEqual(fs.readFileSync(path.join(targetDir, 'ffmpeg' + ext), 'utf8'), 'OLD-WAIT');
     });
   } finally {
     srv.close();

@@ -196,7 +196,9 @@ const SAME_FORMAT = { mov: 'mov', mp4: 'mp4', m4v: 'mp4', mkv: 'mkv' };
 const feat = (caps, kind, name) => !(caps && Array.isArray(caps[kind])) || caps[kind].includes(name);
 
 function qualityValue(hw, codec, s) {
-  if (s.quality === 'custom') return Math.max(0, Math.min(hw === 'amf' && codec === 'av1' ? 255 : hw === 'cpu' && codec === 'av1' ? 63 : 51, Math.round(Number(s.customQ) || 24)));
+  // 0 is a real value on the CPU (lossless for x264/x265); NVIDIA reads 0 as "automatic" and Intel/AMD start at 1
+  if (s.quality === 'custom') { const n = s.customQ === '' || s.customQ == null || !Number.isFinite(Number(s.customQ)) ? 24 : Number(s.customQ);
+    return Math.max(hw === 'cpu' ? 0 : 1, Math.min(hw === 'amf' && codec === 'av1' ? 255 : hw === 'cpu' && codec === 'av1' ? 63 : 51, Math.round(n))); }
   const i = Math.max(0, QNAMES.indexOf(s.quality));
   return QUALITY[hw][codec][i < 0 ? 1 : i];
 }

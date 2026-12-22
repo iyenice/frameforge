@@ -127,12 +127,12 @@
 </main>
 
 <footer>
-  <div id="summary" class="dim"></div>
+  <div id="summary" class="dim" role="status" aria-live="polite"></div>
   <div class="total"><div id="totalBar"></div></div>
   <button id="go" class="primary">Start</button>
 </footer>
 <div id="cmp" hidden>
-  <div class="cmpBox" role="dialog" aria-label="Preview">
+  <div class="cmpBox" role="dialog" aria-modal="true" aria-label="Preview">
     <div class="cmpHead">
       <b id="cmpTitle"></b>
       <span class="grow"></span>
@@ -141,7 +141,7 @@
       <button id="cmpPlay" class="ghost small" title="Open the encoded sample in your video player">Play sample</button>
       <button id="cmpClose" class="small">Close</button>
     </div>
-    <div id="cmpStage"><div id="cmpScroll"><div id="cmpView"><img id="cmpA" alt="Original"><img id="cmpB" alt="Result"><div id="cmpBar"></div></div></div><span class="cmpTag l">Original</span><span class="cmpTag r">Result</span><div id="cmpMsg"></div></div>
+    <div id="cmpStage"><div id="cmpScroll"><div id="cmpView"><img id="cmpA" alt="Original"><img id="cmpB" alt="Result"><div id="cmpBar" role="slider" tabindex="0" aria-label="Divider between original and result" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50"></div></div></div><span class="cmpTag l">Original</span><span class="cmpTag r">Result</span><div id="cmpMsg"></div></div>
     <div class="cmpFoot">
       <label class="cmpPosL">Where in the file<input type="range" id="cmpPos" min="0" max="100" value="50"></label>
       <button id="cmpRedo" class="small">Preview here</button>
@@ -150,7 +150,7 @@
   </div>
 </div>
 <div id="about" hidden>
-  <div class="aboutBox" role="dialog" aria-label="About FrameForge">
+  <div class="aboutBox" role="dialog" aria-modal="true" aria-label="About FrameForge">
     <div class="aboutTop"><span class="mark big"></span><div><b class="aboutName">FrameForge</b><div class="dim" id="aboutVer"></div></div></div>
     <p class="aboutLine">Everyday video converter for Windows.</p>
     <p class="aboutLine">Made by <b>Ilker Yenice</b></p>

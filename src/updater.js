@@ -318,6 +318,23 @@ async function swapBinaries(stagedPaths, targetDir, { moveFile = defaultMoveFile
   return { ffmpegPath: pairs[0].dst, ffprobePath: pairs[1].dst };
 }
 
+// A crash or power cut in the middle of swapBinaries can leave ffmpeg.exe missing next to ffmpeg.exe.old (the
+// working previous version). Put the previous version back, or drop the leftover once the new one is in place.
+function repairSwap(dir, platform = process.platform) {
+  const fixed = [];
+  if (!dir) return fixed;
+  const ext = platform === 'win32' ? '.exe' : '';
+  for (const name of ['ffmpeg', 'ffprobe']) {
+    const dst = path.join(dir, name + ext), bak = dst + '.old';
+    try {
+      if (!fs.existsSync(bak)) continue;
+      if (!fs.existsSync(dst)) { fs.renameSync(bak, dst); fixed.push(name + ' restored from ' + path.basename(bak)); }
+      else { fs.unlinkSync(bak); fixed.push('leftover ' + path.basename(bak) + ' removed'); }
+    } catch (e) { fixed.push(name + ': ' + e.message); }
+  }
+  return fixed;
+}
+
 async function upgradeFfmpeg({
   release = null,
   targetDir,
@@ -438,5 +455,5 @@ module.exports = {
   DEFAULT_VER_URL, DEFAULT_ZIP_URL, DEFAULT_SHA_URL, DEFAULT_GH_API,
   buildVariant, fetchFullRelease,
   parseVersion, newer, parseSha256, pickTargetDir, sha256File,
-  fetchLatestRelease, downloadFile, extractBinaries, verifyBinaries, swapBinaries, upgradeFfmpeg,
+  fetchLatestRelease, downloadFile, extractBinaries, verifyBinaries, swapBinaries, repairSwap, upgradeFfmpeg,
 };
