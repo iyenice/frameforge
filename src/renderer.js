@@ -612,7 +612,22 @@ function applyFfVersion(v) {
   S.ffChecked = true;
   if (!S.settings) return;
   $('#ffInfo').textContent = (v.ok ? v.line : 'ffmpeg not installed') + '  ·  ' + S.ffmpegPath;
-  renderChips(); updateFooter();
+  renderChips(); updateFooter();  if (v.ok) readWaiting();
+}
+// files added while ffmpeg was being installed: read them now, in place
+async function readWaiting() {
+  const wait = S.items.filter((i) => i.waitFf);
+  if (!wait.length) return;
+  const fresh = await FF.addPaths(wait.map((i) => i.path));
+  if (fresh.some((f) => f.waitFf)) return; // still missing (a later ff-version will try again)
+  const byPath = new Map(fresh.map((f) => [f.path.toLowerCase(), f]));
+  S.items = S.items.map((i) => {
+    const f = i.waitFf && byPath.get(i.path.toLowerCase());
+    if (!f) return i;
+    if (S.watchIds.has(i.id)) { S.watchIds.delete(i.id); S.watchIds.add(f.id); }
+    return Object.assign(f, { state: 'ready', trim: { start: '', end: '' }, pct: 0 });
+  });
+  renderList(); updatePreview(); updateFooter();
 }
 function fatal(e) { const m = 'FrameForge could not start: ' + (e && e.message ? e.message : e); const s = document.querySelector('#summary'); if (s) { s.textContent = m; s.style.color = '#ff6b6b'; s.style.whiteSpace = 'normal'; } }
 window.addEventListener('error', (e) => fatal(e.error || e.message));

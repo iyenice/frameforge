@@ -340,4 +340,22 @@ t('a drive that is away keeps its record for 30 days, then it is dropped', () =>
   rec(5 * 86400000); assert.strictEqual(w.run().open.length, 1, 'recent: kept for when the drive is back');
   rec(31 * 86400000); const r = w.run(); assert.deepStrictEqual(r.gone, ['x.mov']); assert.strictEqual(w.left(), null);
 });
+
+t('Recycle Bin space counts only originals the bin still holds (emptying the bin frees it again)', () => {
+  const { binHeld } = require('../src/recycle');
+  const bin = fs.mkdtempSync(path.join(ROOT, 'held-')); const sid = path.join(bin, 'S-1'); fs.mkdirSync(sid);
+  const info = (p, size, t) => { const pb = Buffer.from(p + '\0', 'utf16le'); const b = Buffer.alloc(28 + pb.length); b.writeBigInt64LE(2n, 0); b.writeBigInt64LE(BigInt(size), 8); b.writeBigInt64LE(BigInt(t + 11644473600000) * 10000n, 16); b.writeUInt32LE(pb.length / 2, 24); pb.copy(b, 28); return b; };
+  const t0 = Date.now();
+  const put = (id, p, size) => { fs.writeFileSync(path.join(sid, '$I' + id + '.mov'), info(p, size, t0 + 1000)); fs.writeFileSync(path.join(sid, '$R' + id + '.mov'), 'x'); };
+  put('A', 'C:\\V\\a.mov', 3000); put('B', 'C:\\V\\b.mov', 5000);
+  const e = [{ original: 'C:\\V\\a.mov', origSize: 3000, at: t0 }, { original: 'C:\\V\\b.mov', origSize: 5000, at: t0 }, { original: 'C:\\V\\c.mov', origSize: 7000, at: t0 }];
+  process.env.FRAMEFORGE_RECYCLE = bin;
+  try {
+    assert.strictEqual(binHeld(e, 'C:\\'), 8000, 'c.mov is no longer in the bin');
+    fs.rmSync(path.join(sid, '$RA.mov')); fs.rmSync(path.join(sid, '$IA.mov'));
+    assert.strictEqual(binHeld(e, 'C:\\'), 5000, 'emptied item no longer counts');
+    assert.strictEqual(binHeld([], 'C:\\'), 0);
+  } finally { delete process.env.FRAMEFORGE_RECYCLE; }
+  assert.strictEqual(binHeld(e, path.join(ROOT, 'no-such-drive')), 15000, 'bin unreadable: every entry counts (safe side)');
+});
 console.log(`${pass} passed, ${fail} failed`); fs.rmSync(ROOT, { recursive: true, force: true }); process.exit(fail ? 1 : 0);

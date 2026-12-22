@@ -224,8 +224,12 @@ function expand(paths) {
 }
 
 let nextId = 1;
+const WAIT_FF = 'Waiting for ffmpeg to finish installing; this file is read as soon as it is ready.';
 async function addPaths(paths) {
   const files = expand(paths || []);
+  if (ffVersionPromise) await ffVersionPromise.catch(() => {});
+  // without ffmpeg nothing can be read: the window keeps the files waiting and adds them again once ffmpeg is installed
+  if (ffMissing) return files.map((f) => ({ id: nextId++, path: f, name: path.basename(f), dir: path.dirname(f), mtime: 0, probe: null, error: WAIT_FF, waitFf: true }));
   const items = new Array(files.length);
   let i = 0, done = 0, last = 0;
   // several files are read at once (ffprobe mostly waits on the disk); progress is shown for big batches
@@ -270,8 +274,16 @@ function outputPath(item, s, ext) {
 let watchReplaceOk = false;
 let queue = [], running = new Set(), busy = false, cancelled = false, blocker = null, activeSettings = null, activeWorkers = 1, capsPromise = null;
 let replaceBatchReset = false;
-// bytes of originals this Undo batch put in each drive's Recycle Bin, and each drive's Recycle Bin limits
-const binUsed = new Map(); let binLimitCache = new Map();
+// originals on their way to the Recycle Bin right now (not yet in the Undo list), and each drive's Recycle Bin limits
+const binInFlight = new Map(); let binLimitCache = new Map();
+// bytes of this Undo batch's originals that the Recycle Bin of that drive holds now, plus those on their way there
+function binUsedNow(root) {
+  const R = require('./recycle');
+  const mine = replaceBatchReset ? [] : undoLog.entries.filter((e) => e.where === 'bin' && path.parse(String(e.original)).root.toLowerCase() === root);
+  let used = R.binHeld(mine, root);
+  for (const v of binInFlight.values()) if (v.root === root) used += v.size;
+  return used;
+}
 function binLimitsFor(file) { const root = path.parse(file).root.toLowerCase(); if (!binLimitCache.has(root)) binLimitCache.set(root, require('./recycle').binLimits(file, run).catch(() => null)); return binLimitCache.get(root); }
 const tmpOutputs = new Map(); let placing = 0; // partial results next to the user's files; overwrite steps in progress
 
@@ -557,6 +569,7 @@ async function checkResult(item, plan, tmpOut, pr, job) {
   const label = 'Checking every frame before replacing the original';
   if (job) send('job', { id: job.id, state: 'running', pct: 0, label, fps: 0, speed: 0, eta: null });
   // stoppable like a conversion: Stop or closing the app ends the check and keeps the original
+  const tc0 = Date.now();
   const t = await new Promise((resolve) => {
     const child = spawn(FFMPEG, ['-v', 'level+warning', '-nostdin', '-nostats', '-progress', 'pipe:1', '-i', tmpOut, ...(pr.video ? ['-map', '0:v:0'] : []), ...(pr.audio.length ? ['-map', '0:a'] : []), '-f', 'null', '-'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     running.add(child); let err = '', last = 0;
@@ -577,6 +590,7 @@ async function checkResult(item, plan, tmpOut, pr, job) {
   const bad = t.stderr.split(/\r?\n/).filter((l) => l.trim() && !(/\[warning\]/.test(l) && HARMLESS.test(l)));
   t.stderr = bad.join('\n');
   if (!t.ok || t.stderr.trim()) { log('result check failed for ' + tmpOut + ': ' + t.stderr.trim().split(/\r?\n/).slice(0, 3).join(' | ')); return 'the result did not play back cleanly from start to end'; }
+  log(`result checked in ${((Date.now() - tc0) / 1000).toFixed(1)} s: every frame decodes (${path.basename(tmpOut)})`);
   return '';
 }
 async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
@@ -609,8 +623,8 @@ async function replaceOriginal(item, s, plan, tmpOut, finalOut, size, job) {
     return { out: used, note: 'The original was left in place because FrameForge could not save its record of the overwrite (is the data folder locked or full?); the result was saved next to it.' }; };
   // the Recycle Bin must be able to keep the original until Undo; otherwise Windows deletes it for good
   const binRoot = path.parse(item.path).root.toLowerCase();
-  const binDec = require('./recycle').binDecision(await binLimitsFor(item.path), binUsed.get(binRoot) || 0, ost.size);
-  if (binDec.bin) binUsed.set(binRoot, (binUsed.get(binRoot) || 0) + ost.size); else log(`original kept out of the Recycle Bin: ${binDec.why} (${item.path})`);
+  const binDec = require('./recycle').binDecision(await binLimitsFor(item.path), binUsedNow(binRoot), ost.size);
+  if (binDec.bin) binInFlight.set(item.path, { root: binRoot, size: ost.size }); else log(`original kept out of the Recycle Bin: ${binDec.why} (${item.path})`);
   journal.replace.push(jr); if (!saveJournal()) return unrecorded();
   const fault = (at) => { if (FAULT === at) process.kill(process.pid, 'SIGKILL'); }; // tests only: simulate a hard crash here
   fault('before-trash');
@@ -721,7 +735,6 @@ async function undoAll() {
     } catch (err) { failed.push(Object.assign({}, e, { error: err.message })); log('undo failed for ' + e.original + ': ' + err.message); }
   }
   undoLog.entries = failed.reverse().map(({ error, ...rest }) => rest); saveUndo();
-  if (!undoLog.entries.length) binUsed.clear();
   return { restored, failed: failed.map((f) => path.basename(f.original) + ': ' + f.error), restoredPaths };
 }
 
@@ -729,6 +742,14 @@ async function undoAll() {
 const FF_PAGE = 'https://www.gyan.dev/ffmpeg/builds/';
 let ffVersionLine = '', ffVersionPromise = null, ffChecked = false, ffMissing = false;
 let swapDone = () => {};
+// a new ffmpeg is in place: use it, and tell the window (files added while it was missing are read now)
+function ffReady(ffmpegPath, ffprobePath, line) {
+  FFMPEG = ffmpegPath; FFPROBE = ffprobePath; ffVersionLine = line || ffVersionLine;
+  ffChecked = true; ffMissing = false;
+  swapping = false; swapDone();
+  ffVersionPromise = Promise.resolve();
+  send('ff-version', { line: ffVersionLine.replace(/ Copyright.*/, ''), ok: true, missing: false, path: FFMPEG });
+}
 let upgrading = false, swapping = false, upgradeAbort = null, deferredUpgrade = null, lastFfUpgrade = null;
 const failedAutoVersions = new Set();
 
@@ -819,15 +840,7 @@ async function runFfmpegUpgrade(releaseInfo, isAuto, opts) {
       log('ffmpeg upgrade swap deferred because a conversion started during download');
       return { ok: false, deferred: true, error: 'Conversion started during download; upgrade will retry when idle.' };
     }
-    FFMPEG = res.ffmpegPath;
-    FFPROBE = res.ffprobePath;
-    ffVersionLine = res.ffmpegLine;
-    ffChecked = true;
-    ffMissing = false;
-    swapping = false; swapDone();
-    ffVersionPromise = Promise.resolve();
-    const cleanLine = ffVersionLine.replace(/ Copyright.*/, '');
-    send('ff-version', { line: cleanLine, ok: true, missing: false, path: FFMPEG });
+    ffReady(res.ffmpegPath, res.ffprobePath, res.ffmpegLine);
     send('ff-update', { current: res.version, latest: res.version, newer: false });
     for (const k of Object.keys(pathStats)) delete pathStats[k];
     capsPromise = detectHardware(true);
@@ -893,7 +906,9 @@ function watchTouch(f) {
   }, 2000);
 }
 
-async function runJob(job, lane) {
+// handOff: when given, an overwrite made on the graphics card hands its check-and-replace step to it, so the
+// next file can start encoding while the CPU checks this one (see the worker loop in startQueue)
+async function runJob(job, lane, handOff) {
   const item = job.item; let s = activeSettings, auto = null;
   // Skip already-converted files before running any sample quality search (saves 30-90s on 4K re-runs).
   if (item.probe && item.probe.ffTag) {
@@ -954,7 +969,8 @@ async function runJob(job, lane) {
   let tmpOut = path.join(path.dirname(finalOut), `~ff-${process.pid}-${job.id}.${plan.ext}`);
   for (let k = 1; lst(tmpOut) && k < 100; k++) tmpOut = path.join(path.dirname(finalOut), `~ff-${process.pid}-${job.id}-${k}.${plan.ext}`);
   tmpOutputs.set(tmpOut, Date.now()); saveJournal();
-  const t0 = Date.now(); let lastErr = '', fellBack = [];
+  const t0 = Date.now(); let lastErr = '', fellBack = [], handedOff = false;
+  const cleanup = () => { reserved.delete(finalOut.toLowerCase()); tmpOutputs.delete(tmpOut); binInFlight.delete(item.path); saveJournal(); };
   const attempts = auto && auto.label
     ? [...plan.attempts.filter((a) => a.label === auto.label), ...plan.attempts.filter((a) => a.label !== auto.label)]
     : plan.attempts;
@@ -981,18 +997,37 @@ async function runJob(job, lane) {
         }
         if (s.measure && s.mode === 'video' && plan.comparable) quality = await measure(job, item, plan, tmpOut);
         if (cancelled || job.cancel) break;
-        placing++;
-        try {
-          if (isReplace(s)) {
-            const res = await replaceOriginal(item, s, plan, tmpOut, finalOut, size, job);
-            if (res.kept) { kept = res.kept; placed = item.path; } else placed = res.out;
-            if (res.note) placeNote = res.note;
-          } else { if (FAULT === 'taken-at-place') fs.writeFileSync(finalOut, 'another program'); placed = placeNoReplace(tmpOut, finalOut, log); }
-        } finally { placing--; }
-        try { const pst = fs.statSync(placed); produced.set(placed.toLowerCase(), { size: pst.size, mtime: pst.mtimeMs }); } catch {}
-        log(`#${job.id} done with "${attempt.label}" in ${seconds.toFixed(1)}s -> ${placed}${kept ? ' (original kept: ' + kept + ')' : ''}${quality ? ' ' + JSON.stringify(quality) : ''}`);
-        return send('job', { id: job.id, state: 'done', pct: 100, label: attempt.label, outPath: placed, outSize: kept ? item.probe.size : size,
-          seconds, notes: plan.notes, fellBack, quality, kept, placeNote, auto });
+        const finish = async () => {
+          placing++;
+          try {
+            if (isReplace(s)) {
+              const res = await replaceOriginal(item, s, plan, tmpOut, finalOut, size, job);
+              if (res.kept) { kept = res.kept; placed = item.path; } else placed = res.out;
+              if (res.note) placeNote = res.note;
+            } else { if (FAULT === 'taken-at-place') fs.writeFileSync(finalOut, 'another program'); placed = placeNoReplace(tmpOut, finalOut, log); }
+          } finally { placing--; }
+          try { const pst = fs.statSync(placed); produced.set(placed.toLowerCase(), { size: pst.size, mtime: pst.mtimeMs }); } catch {}
+          log(`#${job.id} done with "${attempt.label}" in ${seconds.toFixed(1)}s -> ${placed}${kept ? ' (original kept: ' + kept + ')' : ''}${quality ? ' ' + JSON.stringify(quality) : ''}`);
+          send('job', { id: job.id, state: 'done', pct: 100, label: attempt.label, outPath: placed, outSize: kept ? item.probe.size : size,
+            seconds, notes: plan.notes, fellBack, quality, kept, placeNote, auto });
+        };
+        // the check decodes on the CPU: worth running beside the next encode only when this one ran on the graphics card
+        if (handOff && isReplace(s) && (attempt.hw !== 'cpu' || (process.env.FRAMEFORGE_SELFTEST && process.env.FRAMEFORGE_HANDOFF_CPU)) && queue.length) { // tests: CPU too
+          handedOff = true;
+          send('job', { id: job.id, state: 'running', pct: 100, label: 'Encoded; waiting for the check' });
+          log(`#${job.id} encoded with "${attempt.label}" in ${seconds.toFixed(1)}s; check and replace run beside the next file`);
+          return handOff(async () => {
+            try {
+              if (cancelled || job.cancel) { try { fs.unlinkSync(tmpOut); } catch {} return send('job', { id: job.id, state: 'cancelled' }); }
+              await finish();
+            } catch (e) {
+              if (!e.keepResult) { try { fs.unlinkSync(tmpOut); } catch {} }
+              log(`#${job.id} error: ${e.message}`);
+              send('job', { id: job.id, state: 'error', msg: friendlyError(e.message, { input: item.path, out: finalOut }) || e.message, detail: e.message });
+            } finally { cleanup(); }
+          });
+        }
+        return await finish();
       }
       ps.fail++;
       lastErr = r.err || 'ffmpeg wrote no output';
@@ -1008,7 +1043,7 @@ async function runJob(job, lane) {
     if (!e.keepResult) { try { fs.unlinkSync(tmpOut); } catch {} }
     log(`#${job.id} error: ${e.message}`);
     send('job', { id: job.id, state: 'error', msg: friendlyError(e.message, { input: item.path, out: finalOut }) || e.message, detail: e.message });
-  } finally { reserved.delete(finalOut.toLowerCase()); tmpOutputs.delete(tmpOut); saveJournal(); }
+  } finally { if (!handedOff) cleanup(); }
 }
 
 async function startQueue(items, s, auto) {
@@ -1017,7 +1052,7 @@ async function startQueue(items, s, auto) {
   activeSettings = Object.assign({}, B.DEFAULTS, s);
   cancelled = false;
   replaceBatchReset = activeSettings.outMode === 'replace' && activeSettings.mode !== 'audio' && !auto;
-  binLimitCache = new Map(); if (replaceBatchReset) binUsed.clear();
+  binLimitCache = new Map();
   try {
     if (capsPromise) await capsPromise;
     queue = items.map((item) => ({ id: item.id, item }));
@@ -1026,8 +1061,16 @@ async function startQueue(items, s, auto) {
     const workers = Math.max(1, Math.min(4, Number(activeSettings.jobs) || 1));
     activeWorkers = workers;
     const t0 = Date.now();
+    // each lane keeps at most one finished overwrite waiting for its check: file 1 is checked while file 2 encodes
     await Promise.all(Array.from({ length: workers }, async (_x, lane) => {
-      while (queue.length && !cancelled) { const job = queue.shift(); await runJob(job, lane); }
+      let checking = null;
+      while (queue.length && !cancelled) {
+        const job = queue.shift(); let next = null;
+        await runJob(job, lane, (fn) => { next = fn; });
+        if (checking) await checking;
+        checking = next ? next() : null;
+      }
+      if (checking) await checking;
     }));
     for (const j of queue) send('job', { id: j.id, state: 'cancelled' });
     queue = [];
@@ -1313,7 +1356,7 @@ else {
     try { fs.mkdirSync(tempDir(), { recursive: true }); } catch {}
     capsPromise = detectHardware().then((c) => { log(`startup: hardware check done ${Date.now() - T_LAUNCH} ms after launch`); return c; });
     if (process.env.FRAMEFORGE_WATCH) setTimeout(() => startWatch(process.env.FRAMEFORGE_WATCH), 1500); // tests only
-    if (process.env.FRAMEFORGE_SELFTEST) require('./selftest')(win, app);
+    if (process.env.FRAMEFORGE_SELFTEST) require('./selftest')(win, app, { fakeInstall: (a, b) => ffReady(a, b, 'ffmpeg version test') });
   });
   // Closing while converting: stop ffmpeg, let an overwrite that is already moving files finish (so no original is
   // left in the Recycle Bin without its replacement and undo entry), then remove partial results before quitting.

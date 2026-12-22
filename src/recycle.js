@@ -68,4 +68,26 @@ function binDecision(lim, used, size) {
   if (lim.max != null && (used || 0) + size > lim.max * 0.9) return { bin: false, why: size > lim.max * 0.9 ? 'the original is too large for the Recycle Bin' : 'the Recycle Bin is too small for all the originals of this batch' };
   return { bin: true };
 }
-module.exports = { parseRecycleInfo, recycleFind, parseBinReg, binLimits, binDecision };
+// Bytes of these Undo entries' originals that are still in the Recycle Bin (one read of the bin for all of them).
+// Originals the user has since removed from the bin no longer count. Where the bin cannot be read, every entry counts.
+function binHeld(entries, root) {
+  if (!entries.length) return 0;
+  const norm = (s) => String(s || '').replace(/^\\\\\?\\/, '').replace(/\//g, '\\').toLowerCase();
+  const binDir = process.env.FRAMEFORGE_RECYCLE || path.join(root, '$Recycle.Bin');
+  let sids; try { sids = fs.readdirSync(binDir); } catch { return entries.reduce((a, e) => a + (Number(e.origSize) || 0), 0); }
+  const want = new Map(); const exts = new Set();
+  for (const e of entries) { const k = norm(e.original); if (!want.has(k)) want.set(k, []); want.get(k).push(e); exts.add(path.extname(k)); }
+  let held = 0; const used = new Set();
+  for (const sid of sids) {
+    let names = []; try { names = fs.readdirSync(path.join(binDir, sid)); } catch { continue; }
+    for (const nm of names) {
+      if (!nm.startsWith('$I') || !exts.has(path.extname(nm).toLowerCase())) continue;
+      let info; try { info = parseRecycleInfo(fs.readFileSync(path.join(binDir, sid, nm))); } catch { continue; }
+      const list = info && want.get(norm(info.path)); if (!list) continue;
+      const e = list.find((x) => !used.has(x) && Number(x.origSize) === info.size && info.time >= Number(x.at || 0) - 5000);
+      if (e && fs.existsSync(path.join(binDir, sid, '$R' + nm.slice(2)))) { used.add(e); held += info.size; }
+    }
+  }
+  return held;
+}
+module.exports = { parseRecycleInfo, recycleFind, parseBinReg, binLimits, binDecision, binHeld };

@@ -1,7 +1,7 @@
 'use strict';
 // Development self test: drives the real window end to end. Enabled only by FRAMEFORGE_SELFTEST=<json file>.
 const fs = require('fs'), path = require('path');
-module.exports = async function (win, app) {
+module.exports = async function (win, app, hooks = {}) {
   const cfg = JSON.parse(fs.readFileSync(process.env.FRAMEFORGE_SELFTEST, 'utf8'));
   const js = (code) => win.webContents.executeJavaScript(code, true);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -14,6 +14,7 @@ module.exports = async function (win, app) {
       if (step.pre) await js(step.pre);
       if (step.set) await js(`window.__test.set(${JSON.stringify(step.set)})`);
       if (step.add) await js(`window.__test.addPaths(${JSON.stringify(step.add)})`);
+      if (step.fakeInstall) hooks.fakeInstall(step.fakeInstall[0], step.fakeInstall[1]);
       if (step.js) await js(step.js);
       if (step.copy) fs.copyFileSync(step.copy[0], step.copy[1]);
       if (step.waitJs) { const t0 = Date.now(); while (!(await js(step.waitJs)) && Date.now() - t0 < 120000) await sleep(300); }
