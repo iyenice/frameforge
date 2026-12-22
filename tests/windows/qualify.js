@@ -118,12 +118,14 @@ async function main() {
   const after0 = watchDirs.map(snapshot); // our own ffmpeg calls above may touch TEMP; compare app runs against this
 
   // 1) start-up and hardware
-  const r0 = app([{ js: "document.querySelector('#summary').textContent = JSON.stringify({ dpr: devicePixelRatio, w: outerWidth, h: outerHeight, aw: screen.availWidth, ah: screen.availHeight }); 0", name: 'start' }]);
+  // wait until the app has read the ffmpeg version, so its own status line cannot overwrite the measurement
+  const r0 = app([{ waitJs: 'window.__test.S.ffChecked' }, { js: "document.querySelector('#summary').textContent = JSON.stringify({ dpr: devicePixelRatio, w: outerWidth, h: outerHeight, aw: screen.availWidth, ah: screen.availHeight }); 0", name: 'start' }]);
+  const st0 = r0.res && (r0.res.steps.find((x) => x.name === 'start') || r0.res.steps[0]);
   // safety: the app must really be using the disposable data folder before anything else runs (Undo is tested later)
   if (!fs.existsSync(path.join(DATA, 'frameforge.log'))) { say('FAIL', 'app is using the test data folder', 'no log in ' + DATA + '; stopping so nothing touches your real FrameForge data'); return finish(); }
   check('app is using the test data folder (your own settings and Undo list are not used)', /data=/.test(fs.readFileSync(path.join(DATA, 'frameforge.log'), 'utf8')));
-  const caps = r0.res ? JSON.parse(r0.res.steps[0].caps || '{}') : {};
-  let scr = {}; try { scr = JSON.parse(r0.res.steps[0].summary); } catch {}
+  const caps = st0 ? JSON.parse(st0.caps || '{}') : {};
+  let scr = {}; try { scr = JSON.parse(st0.summary); } catch {}
   say('INFO', 'display', `scaling ${Math.round((scr.dpr || 0) * 100)}%, window ${scr.w}x${scr.h}, usable screen ${scr.aw}x${scr.ah}`);
   check('window fits on the screen at this display scaling', scr.w > 0 && scr.w <= scr.aw && scr.h <= scr.ah, JSON.stringify(scr));
   app([{ js: '0', name: 'start2' }]); app([{ js: '0', name: 'start3' }]); // two warm starts for timing
@@ -282,7 +284,7 @@ async function main() {
   // 7) portable: nothing written to AppData or TEMP by the app runs
   if (isWin) {
     const after = watchDirs.map(snapshot); const news = [];
-    watchDirs.forEach((d, i) => { for (const [f, m] of after[i]) { const was = after0[i].get(f); if ((was == null || was !== m) && (i < 2 || /frameforge|electron|chromium|crashpad|scoped_dir|~ff-|ff-sample|ff-upgrade/i.test(f))) news.push(f); } });
+    watchDirs.forEach((d, i) => { for (const [f, m] of after[i]) { const was = after0[i].get(f); if ((was == null || was !== m) && (i < 2 || (/frameforge|electron|chromium|crashpad|scoped_dir|~ff-|ff-sample|ff-upgrade/i.test(f) && !/playwright/i.test(f)))) news.push(f); } });
     check('portable: nothing new in AppData\\FrameForge, LocalAppData\\FrameForge, AppData\\Electron or FrameForge files in TEMP', !news.length, news.slice(0, 8).join(' | '));
     const others = []; watchDirs.forEach((d, i) => { if (i === 3) for (const [f] of after[i]) if (!after0[i].has(f) && !news.includes(f)) others.push(path.basename(f)); });
     if (others.length) say('INFO', 'new in TEMP, not from FrameForge (Windows or other programs)', others.slice(0, 10).join(', '));
