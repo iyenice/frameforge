@@ -1012,7 +1012,7 @@ async function runJob(job, lane, handOff) {
             seconds, notes: plan.notes, fellBack, quality, kept, placeNote, auto });
         };
         // the check decodes on the CPU: worth running beside the next encode only when this one ran on the graphics card
-        if (handOff && isReplace(s) && (attempt.hw !== 'cpu' || (process.env.FRAMEFORGE_SELFTEST && process.env.FRAMEFORGE_HANDOFF_CPU)) && queue.length) { // tests: CPU too
+        if (handOff && isReplace(s) && (attempt.hw !== 'cpu' || (process.env.FRAMEFORGE_SELFTEST && process.env.FRAMEFORGE_HANDOFF_CPU)) && queue.length && !(process.env.FRAMEFORGE_SELFTEST && process.env.FRAMEFORGE_NO_HANDOFF)) { // tests: CPU too / off for timing
           handedOff = true;
           send('job', { id: job.id, state: 'running', pct: 100, label: 'Encoded; waiting for the check' });
           log(`#${job.id} encoded with "${attempt.label}" in ${seconds.toFixed(1)}s; check and replace run beside the next file`);

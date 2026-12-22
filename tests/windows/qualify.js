@@ -280,6 +280,26 @@ async function main() {
     const best = Math.min(...times);
     say('INFO', `check speed ${name} HEVC 10-bit, 60 s, 2 audio tracks`, `${best.toFixed(1)} s (${(60 / best).toFixed(1)}x real time; runs ${times.map((x) => x.toFixed(1)).join(' / ')} s)`);
   }
+  // 6c) overwrite batch on the graphics card: three 4K files, each checked while the next encodes, against one after another
+  { const src4k = path.join(WORK, 'media', 'bench 4K hevc.mp4');
+    if (!fs.existsSync(src4k) || !(caps.nvenc && caps.nvenc.hevc) && !(caps.qsv && caps.qsv.hevc)) say('UNVERIFIED', 'overwrite batch speed', 'needs NVIDIA or Intel HEVC encoding and the 4K test clip');
+    else {
+      const timeBatch = (tag, env) => {
+        const d = path.join(WORK, 'batch-' + tag); fs.mkdirSync(d, { recursive: true });
+        const fl = [1, 2, 3].map((k) => { const f = path.join(d, `IMG_10${k}.MOV`); fs.copyFileSync(src4k, f); return f; });
+        const r = app([{ set: { mode: 'video', hw: 'auto', vcodec: 'hevc', container: 'mp4', outMode: 'replace', smart: false, jobs: 1 }, add: fl }, { start: true, name: 'run' }], Object.assign({ FRAMEFORGE_NO_TRASH: '1' }, env));
+        const its = lastItems(r.res); const ok = its.length === 3 && its.every((i) => i.state === 'done' && !i.kept);
+        const log = fs.readFileSync(path.join(DATA, 'frameforge.log'), 'utf8');
+        try { fs.rmSync(d, { recursive: true, force: true }); } catch {}
+        return { ok, its, seconds: r.seconds, log };
+      };
+      const one = timeBatch('one-after-another', { FRAMEFORGE_NO_HANDOFF: '1' });
+      const two = timeBatch('overlapped', {});
+      check('overwrite batch (3 × 4K): every file converted, checked and replaced, both ways', one.ok && two.ok, JSON.stringify([one.its, two.its].map((x) => x.map((i) => i.state + ' ' + (i.kept || i.msg || '')))));
+      check('overwrite batch: checks ran beside the next encode', (two.log.match(/check and replace run beside the next file/g) || []).length >= 2);
+      say('INFO', 'overwrite batch speed (3 × 60 s 4K, graphics card)', `one after another ${one.seconds.toFixed(0)} s, checked while the next encodes ${two.seconds.toFixed(0)} s (${Math.round((1 - two.seconds / one.seconds) * 100)} % faster)`);
+    } }
+
 
   // 7) portable: nothing written to AppData or TEMP by the app runs
   if (isWin) {
